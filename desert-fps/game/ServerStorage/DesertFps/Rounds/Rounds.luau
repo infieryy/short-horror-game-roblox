@@ -5,8 +5,10 @@
 -- dummies, come back a moment after dying, and what they break stands up again by itself (DevConfig).
 -- With enough, the first in line are drawn into two sides and play a match: rounds until one side has won
 -- RoundConfig.WinRounds of them. A round:
---   ready   the arena is closed, the town is whole again, both sides stand at their spawns with full health,
---           armor, rounds and utility, and cannot move, shoot or throw
+--   ready   the arena is closed, the town is whole again, both sides stand at their spawns with full health
+--           and what they carry (Shop/Shop), and cannot move, shoot or throw. The shop is open. It lasts
+--           RoundConfig.Ready, or until both have said they are done buying, and always ends on a
+--           countdown of RoundConfig.Go
 --   fight   until one side is down, or the time is up
 --   over    the result shows; then the next round, the sides at the other ends
 -- After the last round ("done") the result of the match shows, and the two go to the back of the line.
@@ -28,6 +30,7 @@ local DesertFps = script.Parent.Parent
 local Arena = require(script.Parent.Arena)
 local Combat = require(DesertFps.Combat.Combat)
 local Dummies = require(DesertFps.Combat.Dummies)
+local Shop = require(DesertFps.Shop.Shop)
 local Structure = require(DesertFps.Destruction.Structure)
 local UtilityService = require(DesertFps.Utility.UtilityService)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
@@ -234,9 +237,18 @@ local function round(m: Match): (Team?, string)
 	state:SetAttribute("Round", m.round)
 	state:SetAttribute("Arena", site.title)
 	set("ready", Config.Ready)
-	pause(Config.Ready, function()
+	Shop.setOpen(true)
+	local whole = pause(Config.Ready - Config.Go, function()
+		return broken(m) or Shop.ready()
+	end)
+	if not whole then
+		-- Both are done buying: straight to the countdown.
+		state:SetAttribute("Until", workspace:GetServerTimeNow() + Config.Go)
+	end
+	pause(Config.Go, function()
 		return broken(m)
 	end)
+	Shop.setOpen(false)
 	release()
 	WeaponService.setSafe(false)
 
@@ -282,6 +294,11 @@ local function play(teams: { Team })
 	state:SetAttribute("ScoreB", 0)
 	state:SetAttribute("Winner", "")
 	state:SetAttribute("Reason", "")
+	local duelists = {}
+	for _, team in teams do
+		table.move(team.players, 1, #team.players, #duelists + 1, duelists)
+	end
+	Shop.begin(duelists)
 
 	local won: Team? = nil
 	while not (won or m.called) do
@@ -290,6 +307,14 @@ local function play(teams: { Team })
 			winner.score += 1
 			state:SetAttribute("Score" .. winner.key, winner.score)
 		end
+		-- Everyone is paid for the round, and keeps what they carry if they lived through it.
+		local results: { [Player]: Shop.Result } = {}
+		for _, team in teams do
+			for _, player in team.players do
+				results[player] = if not winner then "drawn" elseif team == winner then "won" else "lost"
+			end
+		end
+		Shop.settle(results)
 		state:SetAttribute("Winner", if winner then winner.key else "")
 		state:SetAttribute("Reason", reason)
 		local left = gone(m)
@@ -331,6 +356,7 @@ local function play(teams: { Team })
 		end
 	end
 	match = nil
+	Shop.finish()
 	Arena.open()
 	Structure.restore()
 	UtilityService.clear()
@@ -403,7 +429,7 @@ end
 
 -- A hook for test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevRound:Invoke(what, ...)
 --   "state"                  what the duel is doing now
---   "hurt", player, amount   takes that much off the player, as a shot to the body would
+--   "hurt", player, amount, by   takes that much off the player, as a shot to the body from `by` (if given) would
 --   "clock", seconds         the fight under way ends in that many seconds if nobody wins it first
 --   "score", a, b            sets the rounds each side has won
 --   "arenas", { names }, each   fights in those arenas from the next round on, `each` rounds in one
@@ -411,7 +437,7 @@ end
 local function testHook()
 	local hook = Instance.new("BindableFunction")
 	hook.Name = "DevRound"
-	hook.OnInvoke = function(what: string, first: any, second: any): any
+	hook.OnInvoke = function(what: string, first: any, second: any, third: any): any
 		local m = match
 		if what == "state" then
 			local teams = {}
@@ -440,7 +466,7 @@ local function testHook()
 		elseif what == "hurt" then
 			local character = (first :: Player).Character
 			if character then
-				return Combat.damage(character, second, { weapon = "rifle", zone = "body", from = character:GetPivot().Position })
+				return Combat.damage(character, second, { attacker = third, weapon = "rifle", zone = "body", from = character:GetPivot().Position })
 			end
 		elseif what == "clock" and m and phase == "fight" then
 			m.ends = os.clock() + first

@@ -18,6 +18,11 @@ local WeaponService = require(DesertFps.Weapons.WeaponService)
 
 local UtilityService = {}
 
+-- Asked when a player's body is made: how many charges of that utility they have. Nil, or answering nil: a
+-- full set, and a used charge comes back after a while (practice). A number: that many, and none come back
+-- (the shop: they were bought).
+UtilityService.Supply = nil :: ((player: Player, name: string) -> number?)?
+
 -- The flight is worked out in steps this long.
 local STEP = 1 / 60
 -- A piece is modelled pointing along +X; this turns a frame that looks along a direction into the piece's.
@@ -25,8 +30,8 @@ local AIM = CFrame.Angles(0, math.pi / 2, 0)
 -- Where a dart looks for someone: any of these in the clear and they are seen.
 local SEEN_AT = { "Head", "UpperTorso", "HumanoidRootPart" }
 
--- Charges left, and how many more are on their way back.
-type Carried = { left: number, coming: number }
+-- Charges left, how many more are on their way back, and whether they were bought (none come back).
+type Carried = { left: number, coming: number, bought: boolean }
 type Device = { owner: Player, model: Model, stuckTo: BasePart, eye: Vector3, out: boolean }
 
 local carried: { [Player]: { [string]: Carried } } = {}
@@ -210,15 +215,17 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 	end
 
 	mine.left -= 1
-	mine.coming += 1
 	tell(player, name)
-	task.delay(what.Recharge, function()
-		if carried[player] and carried[player][name] == mine and mine.coming > 0 then
-			mine.coming -= 1
-			mine.left = math.min(what.Charges, mine.left + 1)
-			tell(player, name)
-		end
-	end)
+	if not mine.bought then
+		mine.coming += 1
+		task.delay(what.Recharge, function()
+			if carried[player] and carried[player][name] == mine and mine.coming > 0 then
+				mine.coming -= 1
+				mine.left = math.min(what.Charges, mine.left + 1)
+				tell(player, name)
+			end
+		end)
+	end
 
 	local velocity = direction.Unit * what.Speed
 	local after, hit, heading = flight(origin, velocity, what.Gravity, what.FlightMost)
@@ -244,11 +251,27 @@ function UtilityService.clear()
 	end
 end
 
--- A full set of charges, at every spawn.
+-- How many charges of that utility the player has left.
+function UtilityService.count(player: Player, name: string): number
+	local mine = carried[player] and carried[player][name]
+	return if mine then mine.left else 0
+end
+
+-- One more charge of that utility for the player (bought), up to what it holds.
+function UtilityService.add(player: Player, name: string)
+	local mine = carried[player] and carried[player][name]
+	if mine then
+		mine.left = math.min((Config.Utilities :: any)[name].Charges, mine.left + 1)
+		tell(player, name)
+	end
+end
+
+-- At every spawn: a full set of charges, or what the player is supplied with (UtilityService.Supply).
 local function stock(player: Player)
 	local mine = {}
 	for _, name in Config.Loadout do
-		mine[name] = { left = (Config.Utilities :: any)[name].Charges, coming = 0 }
+		local supplied = if UtilityService.Supply then UtilityService.Supply(player, name) else nil
+		mine[name] = { left = supplied or (Config.Utilities :: any)[name].Charges, coming = 0, bought = supplied ~= nil }
 	end
 	carried[player] = mine
 	for _, name in Config.Loadout do

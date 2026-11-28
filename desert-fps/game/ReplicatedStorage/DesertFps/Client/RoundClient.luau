@@ -19,6 +19,7 @@ local state: Instance
 local hud: any
 local phase = "practice"
 local fightSince = 0 -- when the fight began, by this client's clock
+local readyLine: (() -> string?)? = nil
 local clockShown = ""
 
 -- Whether weapons are on safe: during the countdown nobody shoots or throws.
@@ -63,7 +64,7 @@ local function show()
 	hud:setDuel(own, theirs, if mine then `{round}   {firstTo}` else `{Words.Bench}   {round}`)
 
 	if phase == "ready" then
-		hud:setBanner(round, firstTo, HudConfig.Ink)
+		hud:setBanner(round, (readyLine and readyLine()) or firstTo, HudConfig.Ink)
 	elseif phase == "fight" then
 		fightSince = os.clock()
 		hud:setBanner(Words.Fight, nil, HudConfig.Ink)
@@ -79,7 +80,7 @@ local function show()
 		end
 		local why = (Words.Reasons :: any)[reason] or ""
 		if mine and winner ~= "" and winner ~= mine then
-			why = (Words.Lost :: any)[reason] or why
+			why = (Words.ReasonsLost :: any)[reason] or why
 		end
 		-- A match reads its score, unless it ended because someone left.
 		if done and reason ~= "left" then
@@ -100,9 +101,18 @@ local function watch(camera: Camera)
 	end
 end
 
--- `display` is the Hud that shows it.
-function RoundClient.start(display: any, camera: Camera)
+-- Draws it again: what the line under a round's banner says has changed.
+function RoundClient.refresh()
+	if hud then
+		show()
+	end
+end
+
+-- `display` is the Hud that shows it. `line`, if given, says what stands under the banner while a round
+-- is getting ready (the shop's keys); nil from it leaves the usual line.
+function RoundClient.start(display: any, camera: Camera, line: (() -> string?)?)
 	hud = display
+	readyLine = line
 	state = Shared:WaitForChild("Round")
 	state.AttributeChanged:Connect(show)
 	player:GetAttributeChangedSignal("Team"):Connect(show)

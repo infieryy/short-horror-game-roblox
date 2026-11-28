@@ -31,6 +31,14 @@ local WeaponService = {}
 -- the first to answer true has taken the hit (the recon dart, which is knocked out).
 WeaponService.Struck = {} :: { (part: BasePart, by: Player) -> boolean }
 
+-- What a player is armed with in place of WeaponConfig.Loadout: the weapon of each slot they have, what is
+-- on each (these tables are changed as things are fitted), and how much armor.
+export type Outfit = { weapons: { [string]: string }, attachments: { [string]: Attachments.Chosen }, armor: number }
+-- Asked when a player's body is made. Nil, or answering nil: the loadout everyone has in practice. (The shop.)
+WeaponService.Outfit = nil :: ((player: Player) -> Outfit?)?
+-- Asked when a player wants something put on or taken off a weapon. Nil: anything that fits may go on.
+WeaponService.MayAttach = nil :: ((player: Player, slot: string, socket: string, name: string?) -> boolean)?
+
 -- Weapons are modelled pointing along +X; a hand holds a tool pointing along -Z.
 local AIM = CFrame.Angles(0, math.pi / 2, 0)
 
@@ -216,24 +224,32 @@ local function interruptReload(gunner: Gunner)
 	gunner.reloadEnds = nil
 end
 
+-- A slot holding that weapon, full, with those attachments on.
+local function fullSlot(weaponName: string, attachments: Attachments.Chosen): Slot
+	local weapon = Attachments.build(weaponName, attachments)
+	return { weapon = weaponName, magazine = weapon.Magazine or 0, reserve = weapon.Reserve or 0, attachments = attachments }
+end
+
 local function arm(player: Player, character: Model)
-	local loadout = WeaponConfig.Loadout :: any
-	local kept = fitted[player] or {}
-	fitted[player] = kept
-	local slots = {}
-	for _, name in WeaponConfig.Slots do
-		kept[name] = kept[name] or {}
-		local weapon = Attachments.build(loadout[name], kept[name])
-		slots[name] = {
-			weapon = loadout[name],
-			magazine = weapon.Magazine or 0,
-			reserve = weapon.Reserve or 0,
-			attachments = kept[name],
-		}
+	local outfit = if WeaponService.Outfit then WeaponService.Outfit(player) else nil
+	local loadout = if outfit then outfit.weapons else WeaponConfig.Loadout :: any
+	local kept = if outfit then outfit.attachments else fitted[player] or {}
+	if not outfit then
+		fitted[player] = kept
 	end
+	local slots = {}
+	local first: string? = nil
+	for _, name in WeaponConfig.Slots do
+		if loadout[name] then
+			kept[name] = kept[name] or {}
+			slots[name] = fullSlot(loadout[name], kept[name])
+			first = first or name
+		end
+	end
+	assert(first, "a player is armed with nothing")
 	local gunner: Gunner = {
 		slots = slots,
-		current = WeaponConfig.Slots[1],
+		current = first,
 		readyAt = 0,
 		reloads = 0,
 		walking = false,
@@ -241,7 +257,10 @@ local function arm(player: Player, character: Model)
 		rates = {},
 	}
 	gunners[player] = gunner
-	Combat.enlist(character, loadout.armor)
+	Combat.enlist(character, if outfit then "none" else loadout.armor)
+	if outfit then
+		character:SetAttribute("Armor", outfit.armor)
+	end
 	hold(player, gunner)
 	tell(player, gunner)
 end
@@ -424,24 +443,8 @@ local function onEquip(player: Player, slotName: unknown)
 end
 
 -- Puts an attachment on a socket of the weapon in a slot, or with no name takes off what is there.
-local function onAttach(player: Player, slotName: unknown, socket: unknown, name: unknown)
-	local gunner = gunners[player]
-	if typeof(slotName) ~= "string" or typeof(socket) ~= "string" or not (name == nil or typeof(name) == "string") then
-		return
-	end
-	if not (gunner and humanoidOf(player) and asks(gunner, "attach")) then
-		return
-	end
+local function fit(player: Player, gunner: Gunner, slotName: string, socket: string, name: string?)
 	local slot = gunner.slots[slotName]
-	if
-		not slot
-		or not table.find(AttachmentConfig.Sockets, socket)
-		or slot.attachments[socket] == name
-		or (name ~= nil and Attachments.fits(slot.weapon, name :: string) ~= socket)
-	then
-		tell(player, gunner) -- the client shows a fitting before it is answered: this puts it right
-		return
-	end
 	slot.attachments[socket] = name :: any
 	-- Rounds a smaller magazine cannot hold go back to the reserve.
 	local weapon = Attachments.build(slot.weapon, slot.attachments)
@@ -457,6 +460,30 @@ local function onAttach(player: Player, slotName: unknown, socket: unknown, name
 		hold(player, gunner)
 	end
 	tell(player, gunner)
+end
+
+-- A client asks for that.
+local function onAttach(player: Player, slotName: unknown, socket: unknown, name: unknown)
+	local gunner = gunners[player]
+	if typeof(slotName) ~= "string" or typeof(socket) ~= "string" or not (name == nil or typeof(name) == "string") then
+		return
+	end
+	if not (gunner and humanoidOf(player) and asks(gunner, "attach")) then
+		return
+	end
+	local slot = gunner.slots[slotName]
+	local may = WeaponService.MayAttach
+	if
+		not slot
+		or not table.find(AttachmentConfig.Sockets, socket)
+		or slot.attachments[socket] == name
+		or (name ~= nil and Attachments.fits(slot.weapon, name :: string) ~= socket)
+		or (may ~= nil and not may(player, slotName, socket, name :: string?))
+	then
+		tell(player, gunner) -- the client shows a fitting before it is answered: this puts it right
+		return
+	end
+	fit(player, gunner, slotName, socket, name :: string?)
 end
 
 local function onStance(player: Player, walking: unknown, aiming: unknown)
@@ -528,6 +555,33 @@ function WeaponService.lower(player: Player, seconds: number): boolean
 	local drawn = os.clock() + seconds + weaponOf(gunner).EquipTime - WeaponConfig.Grace
 	gunner.readyAt = math.max(gunner.readyAt, drawn)
 	pace(gunner, humanoid)
+	return true
+end
+
+-- Puts that weapon in the player's slot, full, with those attachments on, and in their hand (bought). False
+-- if they have no body to carry it.
+function WeaponService.give(player: Player, slotName: string, weaponName: string, attachments: Attachments.Chosen): boolean
+	local gunner = gunners[player]
+	if not (gunner and humanoidOf(player)) then
+		return false
+	end
+	gunner.slots[slotName] = fullSlot(weaponName, attachments)
+	gunner.current = slotName
+	gunner.aiming = false
+	interruptReload(gunner)
+	hold(player, gunner)
+	tell(player, gunner)
+	return true
+end
+
+-- Puts that attachment on that socket of the weapon in the player's slot (bought). False if it does not go there.
+function WeaponService.fit(player: Player, slotName: string, socket: string, name: string): boolean
+	local gunner = gunners[player]
+	local slot = gunner and gunner.slots[slotName]
+	if not (gunner and slot and humanoidOf(player)) or Attachments.fits(slot.weapon, name) ~= socket then
+		return false
+	end
+	fit(player, gunner, slotName, socket, name)
 	return true
 end
 

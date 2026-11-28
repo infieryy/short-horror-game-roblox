@@ -7,10 +7,12 @@ return {
 	-- The first side to win this many rounds wins the match (the owner: "make it first to 7").
 	WinRounds = 7,
 
-	-- A round. Ready: both stand at their spawns and can look round, but not move, shoot or throw. Fight: until
-	-- one side is down or the time is up. After: the result shows before the next round. MatchAfter: the same
-	-- after the last round of a match, before the next match.
-	Ready = 5,
+	-- A round. Ready: both stand at their spawns and can look round and buy (Shop/ShopConfig), but not move,
+	-- shoot or throw; once both have said they are done buying it is cut short to its last Go seconds, the
+	-- countdown. Fight: until one side is down or the time is up. After: the result shows before the next
+	-- round. MatchAfter: the same after the last round of a match, before the next match.
+	Ready = 20,
+	Go = 3,
 	Fight = 90,
 	After = 4,
 	MatchAfter = 8,
@@ -67,8 +69,8 @@ return {
 			draw = "NOTHING BETWEEN YOU",
 			left = "OPPONENT LEFT",
 		},
-		-- The same, read by the side that lost the round.
-		Lost = { time = "TIME UP: LESS HEALTH LEFT" },
+		-- The same, read by the side that lost the round, where it reads differently.
+		ReasonsLost = { time = "TIME UP: LESS HEALTH LEFT" },
 	},
 	-- How long FIGHT stays up.
 	FightShown = 1.2,

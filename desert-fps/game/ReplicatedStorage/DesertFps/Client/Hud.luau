@@ -296,6 +296,8 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	self.duelMine = score(Config.Accent, -1)
 	self.duelTheirs = score(Config.Harm, 1)
 	self.duelClock = label(duel, Config.Medium, Config.Font, Enum.TextXAlignment.Center)
+	-- Named, so a test can read what the screen says (build/tests/test_duel_screen.luau).
+	duel.Name, self.duelMine.Name, self.duelTheirs.Name, self.duelClock.Name = "Duel", "Mine", "Theirs", "Clock"
 	self.duelClock.AnchorPoint = Vector2.new(0.5, 1)
 	self.duelClock.Position = UDim2.new(0, 0, 1, -8)
 	self.duelLine = label(duel, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Center)
@@ -312,6 +314,7 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	self.bannerLine.AnchorPoint = Vector2.new(0.5, 0)
 	self.bannerLine.Position = UDim2.new(0.5, 0, 0.5, -Config.Banner.Above + 4)
 	self.bannerLine.Visible = false
+	self.bannerTitle.Name, self.bannerLine.Name = "BannerTitle", "BannerLine"
 
 	-- Top right: who killed whom.
 	self.feed = block(gui, Vector2.new(1, 0), UDim2.new(1, -Config.Edge, 0, Config.Edge), Enum.FillDirection.Vertical, 6)
@@ -340,15 +343,23 @@ function Hud.setRounds(self: any, title: string, rounds: { magazine: number, res
 	(self.reserve.Parent :: Frame).Visible = rounds ~= nil
 end
 
--- The weapons carried, in key order, and which is in hand.
+-- The weapons carried, in key order, and which is in hand. `names` is every slot there is; one with no
+-- title has nothing in it and is not listed.
 function Hud.setSlots(self: any, names: { string }, titles: { [string]: string }, current: string)
 	for index, name in names do
 		local line = self.slotLines[name]
+		if not titles[name] then
+			if line then
+				line.Visible = false
+			end
+			continue
+		end
 		if not line then
 			line = label(self.slots, Config.Small, Config.Font, Enum.TextXAlignment.Right)
 			line.LayoutOrder = index
 			self.slotLines[name] = line
 		end
+		line.Visible = true
 		line.Text = `{string.upper(titles[name])}   {index}`
 		line.TextColor3 = if name == current then Config.Accent else Config.Ink
 		line.TextTransparency = if name == current then 0 else Config.Dim

@@ -2,7 +2,8 @@
 -- Weapon numbers, read by the server (what a shot does) and the client (how it feels).
 -- Angles are degrees, distances studs, times seconds.
 return {
-	-- What every player carries until the shop exists: a weapon in each slot, and armor (CombatConfig.Armor).
+	-- What every player carries in practice: a weapon in each slot, and armor (CombatConfig.Armor). In a match
+	-- it is what they start with and what they buy (Shop/ShopConfig).
 	-- What goes on a weapon, and what that changes in the numbers below, is in AttachmentConfig.
 	Loadout = { primary = "rifle", secondary = "pistol", melee = "knife", armor = "heavy" },
 	-- The slots, in key order: 1, 2, 3.

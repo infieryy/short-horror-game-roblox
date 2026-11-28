@@ -8,7 +8,8 @@
 --   Size   1.4                         its model is that many times as big on this weapon as it was made
 -- Model is the kit piece that shows on the weapon (assets/recipes/attach.py). An attachment with no piece of
 -- its own has Stretch: the weapon's own part of the socket's name is made that many times as long.
--- Everything is free until there is a shop. Changing what is on the weapon in hand draws it again.
+-- In practice everything is free; in a match each has a price (Shop/ShopConfig). Changing what is on the
+-- weapon in hand draws it again.
 return {
 	-- The sockets, in the order the loadout shows them.
 	Sockets = { "muzzle", "optic", "underbarrel", "side", "magazine" },

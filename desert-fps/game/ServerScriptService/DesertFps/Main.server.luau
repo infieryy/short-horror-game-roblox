@@ -12,6 +12,7 @@ local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local Combat = require(DesertFps.Combat.Combat)
 local Rounds = require(DesertFps.Rounds.Rounds)
+local Shop = require(DesertFps.Shop.Shop)
 local TownConfig = require(DesertFps.Town.TownConfig)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
 local UtilityService = require(DesertFps.Utility.UtilityService)
@@ -19,6 +20,7 @@ local UtilityService = require(DesertFps.Utility.UtilityService)
 Combat.start()
 WeaponService.start()
 UtilityService.start()
+Shop.start()
 
 -- Buildings come down when what holds them up is destroyed.
 Structure.start(DevConfig.RebuildSeconds)
@@ -41,6 +43,7 @@ if DevConfig.TestHooks then
 		return Breakable.damage(part, amount, part.Position, Vector3.new(0, -1, 0)) or Structure.knock(part)
 	end
 	damage.Parent = DesertFps
+	Shop.testHook()
 	-- The client makes its own hook when it sees this (WeaponClient).
 	ReplicatedStorage:WaitForChild("DesertFps"):SetAttribute("TestHooks", true)
 end

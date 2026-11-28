@@ -1223,6 +1223,8 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	self.duelMine = score(Config.Accent, -1)
 	self.duelTheirs = score(Config.Harm, 1)
 	self.duelClock = label(duel, Config.Medium, Config.Font, Enum.TextXAlignment.Center)
+	-- Named, so a test can read what the screen says (build/tests/test_duel_screen.luau).
+	duel.Name, self.duelMine.Name, self.duelTheirs.Name, self.duelClock.Name = "Duel", "Mine", "Theirs", "Clock"
 	self.duelClock.AnchorPoint = Vector2.new(0.5, 1)
 	self.duelClock.Position = UDim2.new(0, 0, 1, -8)
 	self.duelLine = label(duel, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Center)
@@ -1239,6 +1241,7 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	self.bannerLine.AnchorPoint = Vector2.new(0.5, 0)
 	self.bannerLine.Position = UDim2.new(0.5, 0, 0.5, -Config.Banner.Above + 4)
 	self.bannerLine.Visible = false
+	self.bannerTitle.Name, self.bannerLine.Name = "BannerTitle", "BannerLine"
 
 	-- Top right: who killed whom.
 	self.feed = block(gui, Vector2.new(1, 0), UDim2.new(1, -Config.Edge, 0, Config.Edge), Enum.FillDirection.Vertical, 6)
@@ -1267,15 +1270,23 @@ function Hud.setRounds(self: any, title: string, rounds: { magazine: number, res
 	(self.reserve.Parent :: Frame).Visible = rounds ~= nil
 end
 
--- The weapons carried, in key order, and which is in hand.
+-- The weapons carried, in key order, and which is in hand. `names` is every slot there is; one with no
+-- title has nothing in it and is not listed.
 function Hud.setSlots(self: any, names: { string }, titles: { [string]: string }, current: string)
 	for index, name in names do
 		local line = self.slotLines[name]
+		if not titles[name] then
+			if line then
+				line.Visible = false
+			end
+			continue
+		end
 		if not line then
 			line = label(self.slots, Config.Small, Config.Font, Enum.TextXAlignment.Right)
 			line.LayoutOrder = index
 			self.slotLines[name] = line
 		end
+		line.Visible = true
 		line.Text = `{string.upper(titles[name])}   {index}`
 		line.TextColor3 = if name == current then Config.Accent else Config.Ink
 		line.TextTransparency = if name == current then 0 else Config.Dim
@@ -1597,13 +1608,21 @@ return LaserSight
 ]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Client", "LoadoutMenu" }, class = "ModuleScript", source = [=[
 --!strict
--- The loadout: what is on the weapon in hand, and what else could be. A row for each socket of the weapon that
--- something fits, with a choice for each thing that fits and one for nothing. It only shows and asks: a
--- choice calls `pick`, and the weapons decide what comes of it.
+-- The loadout, and in a match the shop: what is on the weapon in hand and what else could be, and what there
+-- is to buy. A row for each socket of the weapon that something fits, with a choice for each thing that fits
+-- and one for nothing. In a match there are rows above those for a weapon, armor and utility, every choice
+-- reads its price until it is bought, and the credits and a READY button stand in the panel's corners.
+-- It only shows and asks: a choice calls `pick` or `buy`, and the weapons and the server decide what comes of it.
 -- While it shows the mouse is free, and a click beside the panel closes it.
+
+local UserInputService = game:GetService("UserInputService")
 
 local AttachmentConfig = require(script.Parent.Parent.Weapons.AttachmentConfig)
 local Attachments = require(script.Parent.Parent.Weapons.Attachments)
+local WeaponConfig = require(script.Parent.Parent.Weapons.WeaponConfig)
+local CombatConfig = require(script.Parent.Parent.Combat.CombatConfig)
+local UtilityConfig = require(script.Parent.Parent.Utility.UtilityConfig)
+local ShopConfig = require(script.Parent.Parent.Shop.ShopConfig)
 local Config = require(script.Parent.HudConfig)
 local Hud = require(script.Parent.Hud)
 
@@ -1611,6 +1630,20 @@ local LoadoutMenu = {}
 LoadoutMenu.__index = LoadoutMenu
 
 local Menu = Config.Menu
+local Words = ShopConfig.Words
+
+-- What the menu needs to know of the player's account to be a shop (nil: practice, everything is free).
+export type Shop = {
+	credits: number,
+	ready: boolean,
+	owned: { [string]: boolean }, -- attachments bought for the weapon in hand
+	carried: { [string]: boolean }, -- weapons the player has
+	armor: number,
+	utility: { [string]: number }, -- charges left
+}
+
+-- How a choice stands: "on" is had or fitted, "off" can be chosen, "dim" cannot (no credits for it).
+type Standing = "on" | "off" | "dim"
 
 local function padding(target: Instance, x: number, y: number)
 	local pad = Instance.new("UIPadding")
@@ -1628,12 +1661,35 @@ local function list(target: Instance, direction: Enum.FillDirection, gap: number
 	return layout
 end
 
+-- 2900 as "2,900".
+local function money(amount: number): string
+	local text = tostring(math.floor(amount))
+	local grouped = string.gsub(string.reverse(text), "(%d%d%d)", "%1,")
+	return (string.gsub(string.reverse(grouped), "^,", ""))
+end
+LoadoutMenu.money = money
+
+local function keyName(key: Enum.KeyCode): string
+	local name = UserInputService:GetStringForKeyCode(key)
+	return if name == "" then key.Name else name
+end
+
 -- `gui`: the display's own ScreenGui, so the menu is scaled with it. `pick(socket, name)`: the player chose
--- that attachment for that socket, or nothing for it (no name). `close()`: the player clicked beside the panel.
-function LoadoutMenu.new(gui: ScreenGui, pick: (socket: string, name: string?) -> (), close: () -> ())
+-- that attachment for that socket, or nothing for it (no name). `close()`: the player clicked beside the
+-- panel. `buy(kind, name)`: the player wants to buy that ("weapon", "armor", "utility" or "attachment").
+-- `ready()`: the player is done buying.
+function LoadoutMenu.new(
+	gui: ScreenGui,
+	pick: (socket: string, name: string?) -> (),
+	close: () -> (),
+	buy: (kind: string, name: string) -> (),
+	ready: () -> ()
+)
 	local self = setmetatable({}, LoadoutMenu)
 	self.pick = pick
+	self.buy = buy
 	self.shown = false
+	self.hint = Menu.Hint
 
 	local root = Instance.new("Frame")
 	root.Name = "Loadout"
@@ -1677,12 +1733,20 @@ function LoadoutMenu.new(gui: ScreenGui, pick: (socket: string, name: string?) -
 	heading.Size = UDim2.fromScale(1, 0)
 	heading.AutomaticSize = Enum.AutomaticSize.Y
 	heading.LayoutOrder = 0
-	list(heading, Enum.FillDirection.Vertical, 2)
-	self.title = Hud.label(heading, Config.Medium, Config.Font, Enum.TextXAlignment.Left)
-	local under = Hud.label(heading, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
-	under.Text = "ATTACHMENTS"
-	under.TextTransparency = Config.Dim
-	under.LayoutOrder = 1
+	local names = Instance.new("Frame")
+	names.BackgroundTransparency = 1
+	names.AutomaticSize = Enum.AutomaticSize.XY
+	list(names, Enum.FillDirection.Vertical, 2)
+	self.title = Hud.label(names, Config.Medium, Config.Font, Enum.TextXAlignment.Left)
+	self.under = Hud.label(names, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
+	self.under.TextTransparency = Config.Dim
+	self.under.LayoutOrder = 1
+	names.Parent = heading
+	-- The credits, in the corner across from the title. Only in a match.
+	self.credits = Hud.label(heading, Config.Medium, Config.Font, Enum.TextXAlignment.Right)
+	self.credits.AnchorPoint = Vector2.new(1, 0)
+	self.credits.Position = UDim2.fromScale(1, 0)
+	self.credits.TextColor3 = Config.Accent
 	heading.Parent = panel
 
 	self.rows = Instance.new("Frame")
@@ -1697,15 +1761,33 @@ function LoadoutMenu.new(gui: ScreenGui, pick: (socket: string, name: string?) -
 	self.about = Hud.label(panel, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
 	self.about.TextTransparency = Config.Dim
 	self.about.LayoutOrder = 2
-	self.about.Text = Menu.Hint
+	self.about.Text = self.hint
+	-- Done buying, under everything. Only in a match.
+	local done = Instance.new("TextButton")
+	done.AutoButtonColor = false
+	done.LayoutOrder = 3
+	done.AutomaticSize = Enum.AutomaticSize.XY
+	done.BorderSizePixel = 0
+	done.Font = Config.Font
+	done.TextSize = Config.Small
+	done.Text = `{Words.Ready}   {keyName(ShopConfig.ReadyKey)}`
+	padding(done, Menu.ChoicePadding.X, Menu.ChoicePadding.Y)
+	local round = Instance.new("UICorner")
+	round.CornerRadius = UDim.new(0, Menu.Corner)
+	round.Parent = done
+	done.Activated:Connect(ready)
+	done.Parent = panel
+	self.done = done
 
 	root.Parent = gui
 	self.root = root
 	return self
 end
 
-local function choice(self: any, parent: Instance, order: number, socket: string, name: string?, picked: boolean)
-	local what = if name then (AttachmentConfig.Attachments :: any)[name] else nil
+-- A choice in a row: what it reads, what the line under the panel says of it, how it stands, and what a
+-- click on it does (nothing, if nothing is given).
+local function choice(self: any, parent: Instance, order: number, text: string, about: string, standing: Standing, act: (() -> ())?)
+	local on = standing == "on"
 	local button = Instance.new("TextButton")
 	button.LayoutOrder = order
 	button.AutoButtonColor = false
@@ -1713,39 +1795,113 @@ local function choice(self: any, parent: Instance, order: number, socket: string
 	button.BorderSizePixel = 0
 	button.Font = Config.Font
 	button.TextSize = Config.Small
-	button.Text = string.upper(if what then what.Title else "None")
-	-- The one that is on the weapon is the town's turquoise; the rest wait, pale.
-	button.BackgroundColor3 = if picked then Config.Accent else Config.Ink
-	button.BackgroundTransparency = if picked then 0 else Menu.Choice
-	button.TextColor3 = if picked then Config.Shade else Config.Ink
+	button.Text = text
+	-- What is had or on the weapon is the town's turquoise; the rest wait, pale.
+	button.BackgroundColor3 = if on then Config.Accent else Config.Ink
+	button.BackgroundTransparency = if on then 0 else Menu.Choice
+	button.TextColor3 = if on then Config.Shade else Config.Ink
+	button.TextTransparency = if standing == "dim" then Config.Dim else 0
 	padding(button, Menu.ChoicePadding.X, Menu.ChoicePadding.Y)
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, Menu.Corner)
 	corner.Parent = button
 	button.MouseEnter:Connect(function()
-		self.about.Text = if what then what.About else "Nothing on this socket."
-		if not picked then
+		self.about.Text = about
+		if standing == "off" then
 			button.BackgroundTransparency = Menu.ChoiceUnder
 		end
 	end)
 	button.MouseLeave:Connect(function()
-		self.about.Text = Menu.Hint
-		if not picked then
+		self.about.Text = self.hint
+		if standing == "off" then
 			button.BackgroundTransparency = Menu.Choice
 		end
 	end)
-	button.Activated:Connect(function()
-		self.pick(socket, name)
-	end)
+	if act then
+		button.Activated:Connect(act)
+	end
 	button.Parent = parent
 end
 
--- Shows the loadout of a weapon. `weapon`: its numbers as it is fitted (Attachments.build).
-function LoadoutMenu.show(self: any, weapon: any)
+-- A row: a caption, and a frame for its choices.
+local function row(self: any, order: number, caption: string): Frame
+	local frame = Instance.new("Frame")
+	frame.BackgroundTransparency = 1
+	frame.Size = UDim2.fromScale(1, 0)
+	frame.AutomaticSize = Enum.AutomaticSize.Y
+	frame.LayoutOrder = order
+	local name = Hud.label(frame, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
+	name.AutomaticSize = Enum.AutomaticSize.None
+	name.Size = UDim2.fromOffset(Menu.Caption, Config.Small + 2 * Menu.ChoicePadding.Y) -- as tall as a choice
+	name.TextYAlignment = Enum.TextYAlignment.Center
+	name.TextTransparency = Config.Dim
+	name.Text = caption
+	local choices = Instance.new("Frame")
+	choices.BackgroundTransparency = 1
+	choices.Position = UDim2.fromOffset(Menu.Caption, 0)
+	choices.Size = UDim2.new(1, -Menu.Caption, 0, 0)
+	choices.AutomaticSize = Enum.AutomaticSize.Y
+	list(choices, Enum.FillDirection.Horizontal, Menu.ChoiceGap).Wraps = true
+	choices.Parent = frame
+	frame.Parent = self.rows
+	return choices
+end
+
+-- A thing to buy: bought it stands "on"; otherwise it reads its price, and can be bought if there are the
+-- credits for it.
+local function forSale(self: any, parent: Instance, order: number, title: string, about: string, price: number, had: boolean, shop: Shop, kind: string, name: string)
+	if had then
+		choice(self, parent, order, title, about, "on")
+	elseif shop.credits >= price then
+		choice(self, parent, order, `{title}   {money(price)}`, about, "off", function()
+			self.buy(kind, name)
+		end)
+	else
+		choice(self, parent, order, `{title}   {money(price)}`, about, "dim")
+	end
+end
+
+-- Shows the loadout of a weapon. `weapon`: its numbers as it is fitted (Attachments.build). `shop`: the
+-- player's account in a match; nil in practice, where there is nothing to buy and everything fits for free.
+function LoadoutMenu.show(self: any, weapon: any, shop: Shop?)
 	self.rows:ClearAllChildren()
 	list(self.rows, Enum.FillDirection.Vertical, Menu.Gap)
-	self.title.Text = string.upper(weapon.Title)
-	self.about.Text = Menu.Hint
+	local title = string.upper(weapon.Title)
+	self.title.Text = if shop then Words.Title else title
+	self.under.Text = if shop then "" else "ATTACHMENTS"
+	self.under.Visible = shop == nil
+	self.credits.Text = if shop then `{Words.Credits}   {money(shop.credits)}` else ""
+	self.hint = if shop then string.format(Words.Hint, "B") else Menu.Hint
+	self.about.Text = self.hint
+	self.done.Visible = shop ~= nil
+	if shop then
+		self.done.BackgroundColor3 = if shop.ready then Config.Accent else Config.Ink
+		self.done.BackgroundTransparency = if shop.ready then 0 else Menu.Choice
+		self.done.TextColor3 = if shop.ready then Config.Shade else Config.Ink
+	end
+
+	if shop then
+		local weapons = row(self, -30, Words.Weapons)
+		for index, each in ShopConfig.Weapons :: { any } do
+			local theirs = (WeaponConfig.Weapons :: any)[each.Name]
+			forSale(self, weapons, index, string.upper(theirs.Title), each.About, each.Price, shop.carried[each.Name] == true, shop, "weapon", each.Name)
+		end
+		local armor = row(self, -20, Words.Armor)
+		for index, each in ShopConfig.Armor :: { any } do
+			local amount = (CombatConfig.Armor :: any)[each.Name]
+			forSale(self, armor, index, `{string.upper(each.Name)} {amount}`, each.About, each.Price, shop.armor >= amount, shop, "armor", each.Name)
+		end
+		local utility = row(self, -10, Words.Utility)
+		for index, each in ShopConfig.Utility :: { any } do
+			local theirs = (UtilityConfig.Utilities :: any)[each.Name]
+			local left = shop.utility[each.Name] or 0
+			forSale(self, utility, index, `{string.upper(theirs.Title)} {left}/{theirs.Charges}`, each.About, each.Price, left >= theirs.Charges, shop, "utility", each.Name)
+		end
+		-- What follows is for the weapon in hand.
+		local heading = Hud.label(self.rows, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
+		heading.LayoutOrder = -1
+		heading.Text = `{title} ATTACHMENTS`
+	end
 
 	local rows = 0
 	for order, socket in AttachmentConfig.Sockets do
@@ -1761,33 +1917,28 @@ function LoadoutMenu.show(self: any, weapon: any)
 		table.sort(names)
 		rows += 1
 
-		local row = Instance.new("Frame")
-		row.BackgroundTransparency = 1
-		row.Size = UDim2.fromScale(1, 0)
-		row.AutomaticSize = Enum.AutomaticSize.Y
-		row.LayoutOrder = order
-		local caption = Hud.label(row, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
-		caption.AutomaticSize = Enum.AutomaticSize.None
-		caption.Size = UDim2.fromOffset(Menu.Caption, Config.Small + 2 * Menu.ChoicePadding.Y) -- as tall as a choice
-		caption.TextYAlignment = Enum.TextYAlignment.Center
-		caption.TextTransparency = Config.Dim
-		caption.Text = string.upper(socket)
-		local choices = Instance.new("Frame")
-		choices.BackgroundTransparency = 1
-		choices.Position = UDim2.fromOffset(Menu.Caption, 0)
-		choices.Size = UDim2.new(1, -Menu.Caption, 0, 0)
-		choices.AutomaticSize = Enum.AutomaticSize.Y
-		list(choices, Enum.FillDirection.Horizontal, Menu.ChoiceGap).Wraps = true
+		local choices = row(self, order, string.upper(socket))
 		local on = weapon.Attached[socket]
-		choice(self, choices, 0, socket, nil, on == nil)
+		choice(self, choices, 0, "NONE", "Nothing on this socket.", if on == nil then "on" else "off", function()
+			self.pick(socket, nil)
+		end)
 		for index, name in names do
-			choice(self, choices, index, socket, name, on == name)
+			local what = (AttachmentConfig.Attachments :: any)[name]
+			local label = string.upper(what.Title)
+			if on == name then
+				choice(self, choices, index, label, what.About, "on")
+			elseif not shop or shop.owned[name] then
+				choice(self, choices, index, label, what.About, "off", function()
+					self.pick(socket, name)
+				end)
+			else
+				forSale(self, choices, index, label, what.About, (ShopConfig.Attachments :: any)[name], false, shop, "attachment", name)
+			end
 		end
-		choices.Parent = row
-		row.Parent = self.rows
 	end
 	if rows == 0 then
 		local none = Hud.label(self.rows, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
+		none.LayoutOrder = 99
 		none.Text = `Nothing goes on the {string.lower(weapon.Title)}.`
 	end
 
@@ -1905,6 +2056,7 @@ local state: Instance
 local hud: any
 local phase = "practice"
 local fightSince = 0 -- when the fight began, by this client's clock
+local readyLine: (() -> string?)? = nil
 local clockShown = ""
 
 -- Whether weapons are on safe: during the countdown nobody shoots or throws.
@@ -1949,7 +2101,7 @@ local function show()
 	hud:setDuel(own, theirs, if mine then `{round}   {firstTo}` else `{Words.Bench}   {round}`)
 
 	if phase == "ready" then
-		hud:setBanner(round, firstTo, HudConfig.Ink)
+		hud:setBanner(round, (readyLine and readyLine()) or firstTo, HudConfig.Ink)
 	elseif phase == "fight" then
 		fightSince = os.clock()
 		hud:setBanner(Words.Fight, nil, HudConfig.Ink)
@@ -1965,7 +2117,7 @@ local function show()
 		end
 		local why = (Words.Reasons :: any)[reason] or ""
 		if mine and winner ~= "" and winner ~= mine then
-			why = (Words.Lost :: any)[reason] or why
+			why = (Words.ReasonsLost :: any)[reason] or why
 		end
 		-- A match reads its score, unless it ended because someone left.
 		if done and reason ~= "left" then
@@ -1986,9 +2138,18 @@ local function watch(camera: Camera)
 	end
 end
 
--- `display` is the Hud that shows it.
-function RoundClient.start(display: any, camera: Camera)
+-- Draws it again: what the line under a round's banner says has changed.
+function RoundClient.refresh()
+	if hud then
+		show()
+	end
+end
+
+-- `display` is the Hud that shows it. `line`, if given, says what stands under the banner while a round
+-- is getting ready (the shop's keys); nil from it leaves the usual line.
+function RoundClient.start(display: any, camera: Camera, line: (() -> string?)?)
 	hud = display
+	readyLine = line
 	state = Shared:WaitForChild("Round")
 	state.AttributeChanged:Connect(show)
 	player:GetAttributeChangedSignal("Team"):Connect(show)
@@ -2009,6 +2170,57 @@ function RoundClient.start(display: any, camera: Camera)
 end
 
 return RoundClient
+]=] },
+	{ path = { "ReplicatedStorage", "DesertFps", "Client", "ShopClient" }, class = "ModuleScript", source = [=[
+--!strict
+-- The player's side of the shop: what the server says their account is, and the asking. The server keeps the
+-- credits and decides every purchase (ServerStorage Shop/Shop); the loadout menu shows it (Client/LoadoutMenu).
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+
+local ShopClient = {}
+
+-- The player's account as the server last told it. `paid`: credits the round that just ended brought.
+export type Account = {
+	credits: number,
+	open: boolean,
+	ready: boolean,
+	owned: { [string]: { [string]: boolean } },
+	paid: number?,
+}
+
+local account: Account? = nil
+
+local function remote(name: string): RemoteEvent
+	return Shared:WaitForChild("Remotes"):WaitForChild(name) :: RemoteEvent
+end
+
+-- The player's account, or nil in practice, where there is no shop.
+function ShopClient.account(): Account?
+	return account
+end
+
+-- Asks to buy that: a "weapon", "armor", "utility", or an "attachment" for the weapon in `slot`.
+function ShopClient.buy(kind: string, name: string, slot: string?)
+	remote("Buy"):FireServer(kind, name, slot)
+end
+
+-- Says the player is done buying.
+function ShopClient.ready()
+	remote("Buy"):FireServer("ready")
+end
+
+-- `changed` is called whenever the server says something new about the account.
+function ShopClient.start(changed: (account: Account?) -> ())
+	remote("Shop").OnClientEvent:Connect(function(told: Account?)
+		account = told
+		changed(told)
+	end)
+end
+
+return ShopClient
 ]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Client", "Sounds" }, class = "ModuleScript", source = [=[
 --!strict
@@ -2806,10 +3018,12 @@ return {
 	-- The first side to win this many rounds wins the match (the owner: "make it first to 7").
 	WinRounds = 7,
 
-	-- A round. Ready: both stand at their spawns and can look round, but not move, shoot or throw. Fight: until
-	-- one side is down or the time is up. After: the result shows before the next round. MatchAfter: the same
-	-- after the last round of a match, before the next match.
-	Ready = 5,
+	-- A round. Ready: both stand at their spawns and can look round and buy (Shop/ShopConfig), but not move,
+	-- shoot or throw; once both have said they are done buying it is cut short to its last Go seconds, the
+	-- countdown. Fight: until one side is down or the time is up. After: the result shows before the next
+	-- round. MatchAfter: the same after the last round of a match, before the next match.
+	Ready = 20,
+	Go = 3,
 	Fight = 90,
 	After = 4,
 	MatchAfter = 8,
@@ -2866,11 +3080,88 @@ return {
 			draw = "NOTHING BETWEEN YOU",
 			left = "OPPONENT LEFT",
 		},
-		-- The same, read by the side that lost the round.
-		Lost = { time = "TIME UP: LESS HEALTH LEFT" },
+		-- The same, read by the side that lost the round, where it reads differently.
+		ReasonsLost = { time = "TIME UP: LESS HEALTH LEFT" },
 	},
 	-- How long FIGHT stays up.
 	FightShown = 1.2,
+}
+]=] },
+	{ path = { "ReplicatedStorage", "DesertFps", "Shop", "ShopConfig" }, class = "ModuleScript", source = [=[
+--!strict
+-- The shop: what a duelist is paid, what there is to buy and what it costs. The server keeps the credits and
+-- decides every purchase (ServerStorage Shop/Shop); the client shows the prices (Client/LoadoutMenu).
+-- It works as in Valorant, the game's reference: buying is done before a round, at the spawn; what is bought
+-- is kept from round to round until its owner dies, and whoever dies starts the next round with Start alone.
+-- In practice there is no shop: everything is carried and every attachment is free.
+return {
+	Credits = {
+		-- At the start of a match.
+		Start = 800,
+		-- For a round won. For a round lost: Loss, and LossMore on top for each round lost in a row before
+		-- it, up to LossMost. A round nobody won pays both sides Loss.
+		Win = 3000,
+		Loss = 1900,
+		LossMore = 500,
+		LossMost = 2900,
+		-- For each kill.
+		Kill = 200,
+		-- Nobody holds more than this.
+		Most = 9000,
+	},
+
+	-- What a duelist has at the start of a match, and again after dying: the weapon of each slot. No armor,
+	-- no utility.
+	Start = { secondary = "pistol", melee = "knife" },
+
+	-- Weapons to buy, in the order the shop shows them: the slot each goes in, its price, and what the shop
+	-- says of it.
+	Weapons = {
+		{ Name = "rifle", Slot = "primary", Price = 2900, About = "Automatic. One shot to the head kills, at any range. Goes through a wall." },
+	},
+	-- Armor to buy (CombatConfig.Armor), in the order the shop shows it. Buying one brings the armor up to
+	-- that much; it is refused to someone who already has as much.
+	Armor = {
+		{ Name = "light", Price = 400, About = "Takes the first 25 damage. Kept while you live, as worn as it is." },
+		{ Name = "heavy", Price = 1000, About = "Takes the first 50 damage. Kept while you live, as worn as it is." },
+	},
+	-- Utility to buy (UtilityConfig), one charge at a time, up to the Charges it has there. A bought charge
+	-- is kept until it is thrown; it does not come back by itself.
+	Utility = {
+		{ Name = "recon", Price = 300, About = "Thrown, it sticks and shows you every enemy it can see, through walls." },
+	},
+	-- Attachments (AttachmentConfig). One is bought for the weapon it is put on, and goes when that weapon
+	-- does. One that is bought can be taken off and put back for nothing, while the shop is open.
+	Attachments = {
+		suppressor = 300,
+		compensator = 200,
+		reddot = 200,
+		scope = 400,
+		foregrip = 200,
+		laser = 150,
+		magazine = 250,
+	},
+
+	-- Purchases a player may ask for: one every AskInterval seconds.
+	AskInterval = 0.1,
+	-- The key that says "I am done buying" (RoundConfig.Go).
+	ReadyKey = Enum.KeyCode.F,
+
+	-- What the screen says.
+	Words = {
+		Title = "BUY",
+		Credits = "CREDITS",
+		Weapons = "WEAPON",
+		Armor = "ARMOR",
+		Utility = "UTILITY",
+		Owned = "OWNED",
+		Ready = "READY",
+		Waiting = "READY: WAITING FOR THE OTHER SIDE",
+		Keys = "%s  BUY     %s  READY",
+		Paid = "+%s CREDITS",
+		Closed = "THE SHOP IS CLOSED",
+		Hint = "%s closes. What you buy is yours until you die.",
+	},
 }
 ]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Sound", "SoundConfig" }, class = "ModuleScript", source = [=[
@@ -3058,7 +3349,8 @@ return {
 -- looks). Times are seconds, distances studs.
 -- Until there are teams, everyone but the thrower is an enemy, the target dummies too.
 return {
-	-- What every player carries until there is a shop, in the order the display lists it.
+	-- The utility there is, in the order the display lists it. In practice everyone carries a full set; in a
+	-- match a charge is bought (Shop/ShopConfig).
 	Loadout = { "recon" },
 
 	Utilities = {
@@ -3072,7 +3364,7 @@ return {
 			-- lost on a wall across a square, and nobody could shoot it down.
 			Model = "util_dart",
 			Size = 1.6,
-			-- A used charge comes back after Recharge.
+			-- In practice a used charge comes back after Recharge. A bought one does not.
 			Charges = 2,
 			Recharge = 25,
 			-- Throwing: the weapon is put away for ThrowTime, the dart leaves, and the weapon is drawn again.
@@ -3165,7 +3457,8 @@ return {
 --   Size   1.4                         its model is that many times as big on this weapon as it was made
 -- Model is the kit piece that shows on the weapon (assets/recipes/attach.py). An attachment with no piece of
 -- its own has Stretch: the weapon's own part of the socket's name is made that many times as long.
--- Everything is free until there is a shop. Changing what is on the weapon in hand draws it again.
+-- In practice everything is free; in a match each has a price (Shop/ShopConfig). Changing what is on the
+-- weapon in hand draws it again.
 return {
 	-- The sockets, in the order the loadout shows them.
 	Sockets = { "muzzle", "optic", "underbarrel", "side", "magazine" },
@@ -3795,7 +4088,8 @@ return {
 -- Weapon numbers, read by the server (what a shot does) and the client (how it feels).
 -- Angles are degrees, distances studs, times seconds.
 return {
-	-- What every player carries until the shop exists: a weapon in each slot, and armor (CombatConfig.Armor).
+	-- What every player carries in practice: a weapon in each slot, and armor (CombatConfig.Armor). In a match
+	-- it is what they start with and what they buy (Shop/ShopConfig).
 	-- What goes on a weapon, and what that changes in the numbers below, is in AttachmentConfig.
 	Loadout = { primary = "rifle", secondary = "pistol", melee = "knife", armor = "heavy" },
 	-- The slots, in key order: 1, 2, 3.
@@ -4019,6 +4313,7 @@ local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local Combat = require(DesertFps.Combat.Combat)
 local Rounds = require(DesertFps.Rounds.Rounds)
+local Shop = require(DesertFps.Shop.Shop)
 local TownConfig = require(DesertFps.Town.TownConfig)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
 local UtilityService = require(DesertFps.Utility.UtilityService)
@@ -4026,6 +4321,7 @@ local UtilityService = require(DesertFps.Utility.UtilityService)
 Combat.start()
 WeaponService.start()
 UtilityService.start()
+Shop.start()
 
 -- Buildings come down when what holds them up is destroyed.
 Structure.start(DevConfig.RebuildSeconds)
@@ -4048,6 +4344,7 @@ if DevConfig.TestHooks then
 		return Breakable.damage(part, amount, part.Position, Vector3.new(0, -1, 0)) or Structure.knock(part)
 	end
 	damage.Parent = DesertFps
+	Shop.testHook()
 	-- The client makes its own hook when it sees this (WeaponClient).
 	ReplicatedStorage:WaitForChild("DesertFps"):SetAttribute("TestHooks", true)
 end
@@ -7800,8 +8097,10 @@ return Arena
 -- dummies, come back a moment after dying, and what they break stands up again by itself (DevConfig).
 -- With enough, the first in line are drawn into two sides and play a match: rounds until one side has won
 -- RoundConfig.WinRounds of them. A round:
---   ready   the arena is closed, the town is whole again, both sides stand at their spawns with full health,
---           armor, rounds and utility, and cannot move, shoot or throw
+--   ready   the arena is closed, the town is whole again, both sides stand at their spawns with full health
+--           and what they carry (Shop/Shop), and cannot move, shoot or throw. The shop is open. It lasts
+--           RoundConfig.Ready, or until both have said they are done buying, and always ends on a
+--           countdown of RoundConfig.Go
 --   fight   until one side is down, or the time is up
 --   over    the result shows; then the next round, the sides at the other ends
 -- After the last round ("done") the result of the match shows, and the two go to the back of the line.
@@ -7823,6 +8122,7 @@ local DesertFps = script.Parent.Parent
 local Arena = require(script.Parent.Arena)
 local Combat = require(DesertFps.Combat.Combat)
 local Dummies = require(DesertFps.Combat.Dummies)
+local Shop = require(DesertFps.Shop.Shop)
 local Structure = require(DesertFps.Destruction.Structure)
 local UtilityService = require(DesertFps.Utility.UtilityService)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
@@ -8029,9 +8329,18 @@ local function round(m: Match): (Team?, string)
 	state:SetAttribute("Round", m.round)
 	state:SetAttribute("Arena", site.title)
 	set("ready", Config.Ready)
-	pause(Config.Ready, function()
+	Shop.setOpen(true)
+	local whole = pause(Config.Ready - Config.Go, function()
+		return broken(m) or Shop.ready()
+	end)
+	if not whole then
+		-- Both are done buying: straight to the countdown.
+		state:SetAttribute("Until", workspace:GetServerTimeNow() + Config.Go)
+	end
+	pause(Config.Go, function()
 		return broken(m)
 	end)
+	Shop.setOpen(false)
 	release()
 	WeaponService.setSafe(false)
 
@@ -8077,6 +8386,11 @@ local function play(teams: { Team })
 	state:SetAttribute("ScoreB", 0)
 	state:SetAttribute("Winner", "")
 	state:SetAttribute("Reason", "")
+	local duelists = {}
+	for _, team in teams do
+		table.move(team.players, 1, #team.players, #duelists + 1, duelists)
+	end
+	Shop.begin(duelists)
 
 	local won: Team? = nil
 	while not (won or m.called) do
@@ -8085,6 +8399,14 @@ local function play(teams: { Team })
 			winner.score += 1
 			state:SetAttribute("Score" .. winner.key, winner.score)
 		end
+		-- Everyone is paid for the round, and keeps what they carry if they lived through it.
+		local results: { [Player]: Shop.Result } = {}
+		for _, team in teams do
+			for _, player in team.players do
+				results[player] = if not winner then "drawn" elseif team == winner then "won" else "lost"
+			end
+		end
+		Shop.settle(results)
 		state:SetAttribute("Winner", if winner then winner.key else "")
 		state:SetAttribute("Reason", reason)
 		local left = gone(m)
@@ -8126,6 +8448,7 @@ local function play(teams: { Team })
 		end
 	end
 	match = nil
+	Shop.finish()
 	Arena.open()
 	Structure.restore()
 	UtilityService.clear()
@@ -8198,7 +8521,7 @@ end
 
 -- A hook for test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevRound:Invoke(what, ...)
 --   "state"                  what the duel is doing now
---   "hurt", player, amount   takes that much off the player, as a shot to the body would
+--   "hurt", player, amount, by   takes that much off the player, as a shot to the body from `by` (if given) would
 --   "clock", seconds         the fight under way ends in that many seconds if nobody wins it first
 --   "score", a, b            sets the rounds each side has won
 --   "arenas", { names }, each   fights in those arenas from the next round on, `each` rounds in one
@@ -8206,7 +8529,7 @@ end
 local function testHook()
 	local hook = Instance.new("BindableFunction")
 	hook.Name = "DevRound"
-	hook.OnInvoke = function(what: string, first: any, second: any): any
+	hook.OnInvoke = function(what: string, first: any, second: any, third: any): any
 		local m = match
 		if what == "state" then
 			local teams = {}
@@ -8235,7 +8558,7 @@ local function testHook()
 		elseif what == "hurt" then
 			local character = (first :: Player).Character
 			if character then
-				return Combat.damage(character, second, { weapon = "rifle", zone = "body", from = character:GetPivot().Position })
+				return Combat.damage(character, second, { attacker = third, weapon = "rifle", zone = "body", from = character:GetPivot().Position })
 			end
 		elseif what == "clock" and m and phase == "fight" then
 			m.ends = os.clock() + first
@@ -8280,6 +8603,322 @@ function Rounds.start(how: Practice)
 end
 
 return Rounds
+]=] },
+	{ path = { "ServerStorage", "DesertFps", "Shop", "Shop" }, class = "ModuleScript", source = [=[
+--!strict
+-- The shop. Server only: it keeps every duelist's credits and what they have bought, and decides every
+-- purchase. Prices and pay are ShopConfig.
+--
+-- A duelist has an account for the length of a match (Rounds opens and closes them). Their kit is what they
+-- carry into the next round: the weapon of each slot, what is on each weapon and what was bought for it,
+-- their armor and their utility. The weapons and the utility ask for it when a body is made
+-- (WeaponService.Outfit, UtilityService.Supply). Whoever is alive when a round ends keeps their kit as it
+-- is then, armor and unused utility included; whoever is dead is back to ShopConfig.Start.
+-- A player with no account is in practice: the weapons give them everything, free.
+--
+-- A client asks with the Buy remote: ("weapon" | "armor" | "utility" | "attachment", name, slot) or ("ready").
+-- Each player is told their own account with the Shop remote, and nobody else's: nil for none, or
+--   { credits, open (whether buying is allowed now), ready, owned (slot -> attachments bought for its
+--     weapon), paid (credits the last round brought, when it has just ended) }.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+local Config = require(Shared.Shop.ShopConfig)
+local CombatConfig = require(Shared.Combat.CombatConfig)
+local UtilityConfig = require(Shared.Utility.UtilityConfig)
+local Attachments = require(Shared.Weapons.Attachments)
+local DesertFps = script.Parent.Parent
+local Combat = require(DesertFps.Combat.Combat)
+local UtilityService = require(DesertFps.Utility.UtilityService)
+local WeaponService = require(DesertFps.Weapons.WeaponService)
+
+local Shop = {}
+
+type Kit = {
+	weapons: { [string]: string }, -- slot -> weapon
+	attachments: { [string]: Attachments.Chosen }, -- slot -> what is on its weapon; the weapons change these
+	owned: { [string]: { [string]: boolean } }, -- slot -> attachments bought for its weapon
+	armor: number,
+	utility: { [string]: number }, -- charges
+}
+type Account = {
+	credits: number,
+	kit: Kit,
+	lost: number, -- rounds lost in a row
+	ready: boolean,
+	askedAt: number,
+}
+export type Result = "won" | "lost" | "drawn"
+
+local accounts: { [Player]: Account } = {}
+local open = false
+local remotes: { [string]: RemoteEvent } = {}
+
+local function startKit(): Kit
+	local kit: Kit = { weapons = {}, attachments = {}, owned = {}, armor = 0, utility = {} }
+	for slot, weapon in Config.Start :: { [string]: string } do
+		kit.weapons[slot] = weapon
+		kit.attachments[slot] = {}
+		kit.owned[slot] = {}
+	end
+	return kit
+end
+
+local function tell(player: Player, paid: number?)
+	local account = accounts[player]
+	if player.Parent ~= Players then
+		return
+	end
+	remotes.Shop:FireClient(player, if account
+		then { credits = account.credits, open = open, ready = account.ready, owned = account.kit.owned, paid = paid }
+		else nil)
+end
+
+local function pay(account: Account, amount: number)
+	account.credits = math.clamp(account.credits + amount, 0, Config.Credits.Most)
+end
+
+local function living(player: Player): Model?
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	return if character and humanoid and humanoid.Health > 0 then character else nil
+end
+
+local function entry(list: { any }, name: string): any
+	for _, each in list do
+		if each.Name == name then
+			return each
+		end
+	end
+	return nil
+end
+
+-- Takes the price off the account if it can pay. Returns whether it could.
+local function charge(account: Account, price: number): boolean
+	if account.credits < price then
+		return false
+	end
+	account.credits -= price
+	return true
+end
+
+-- One purchase. Returns whether it was made.
+local function buy(player: Player, kind: string, name: string, slot: string?): boolean
+	local account = accounts[player]
+	local character = living(player)
+	if not (account and character and open) then
+		return false
+	end
+	local kit = account.kit
+	if kind == "weapon" then
+		local what = entry(Config.Weapons, name)
+		if not what or kit.weapons[what.Slot] == name or not charge(account, what.Price) then
+			return false
+		end
+		kit.weapons[what.Slot] = name
+		kit.attachments[what.Slot] = {}
+		kit.owned[what.Slot] = {}
+		WeaponService.give(player, what.Slot, name, kit.attachments[what.Slot])
+	elseif kind == "armor" then
+		local what = entry(Config.Armor, name)
+		local amount = (CombatConfig.Armor :: any)[name]
+		local has = (character:GetAttribute("Armor") :: number?) or 0
+		if not (what and amount) or has >= amount or not charge(account, what.Price) then
+			return false
+		end
+		character:SetAttribute("Armor", amount)
+		kit.armor = amount
+	elseif kind == "utility" then
+		local what = entry(Config.Utility, name)
+		local theirs = (UtilityConfig.Utilities :: any)[name]
+		if not (what and theirs) or UtilityService.count(player, name) >= theirs.Charges or not charge(account, what.Price) then
+			return false
+		end
+		UtilityService.add(player, name)
+		kit.utility[name] = UtilityService.count(player, name)
+	elseif kind == "attachment" then
+		local price = (Config.Attachments :: any)[name]
+		local weapon = slot and kit.weapons[slot]
+		local socket = weapon and Attachments.fits(weapon, name)
+		if not (price and slot and socket) or kit.owned[slot][name] or not charge(account, price) then
+			return false
+		end
+		kit.owned[slot][name] = true
+		WeaponService.fit(player, slot, socket, name)
+	else
+		return false
+	end
+	return true
+end
+
+local function onBuy(player: Player, kind: unknown, name: unknown, slot: unknown)
+	local account = accounts[player]
+	local now = os.clock()
+	if not account or now - account.askedAt < Config.AskInterval or typeof(kind) ~= "string" then
+		return
+	end
+	account.askedAt = now
+	if kind == "ready" then
+		account.ready = open
+	elseif typeof(name) == "string" and (slot == nil or typeof(slot) == "string") then
+		buy(player, kind, name, slot :: string?)
+	end
+	tell(player) -- whatever came of it: the client shows what the server has
+end
+
+-- Opens an account for each of a match's players: the starting credits and kit.
+function Shop.begin(players: { Player })
+	for _, player in players do
+		accounts[player] = { credits = Config.Credits.Start, kit = startKit(), lost = 0, ready = false, askedAt = 0 }
+		tell(player)
+	end
+end
+
+-- Closes every account: everyone is in practice again.
+function Shop.finish()
+	open = false
+	for player in accounts do
+		accounts[player] = nil
+		tell(player)
+	end
+end
+
+-- Opens the shop for buying, or closes it. Opening it, nobody is ready yet.
+function Shop.setOpen(on: boolean)
+	open = on
+	for player, account in accounts do
+		account.ready = false
+		tell(player)
+	end
+end
+
+-- Whether every duelist still in the game has said they are done buying.
+function Shop.ready(): boolean
+	local any = false
+	for player, account in accounts do
+		if player.Parent == Players then
+			any = true
+			if not account.ready then
+				return false
+			end
+		end
+	end
+	return any
+end
+
+-- A round is over. Everyone is paid for how it went for them, and their kit for the next round is settled:
+-- as it is now for the living, the starting kit for the dead.
+function Shop.settle(results: { [Player]: Result })
+	local credits = Config.Credits
+	for player, result in results do
+		local account = accounts[player]
+		if not account then
+			continue
+		end
+		local amount = credits.Win
+		if result == "won" then
+			account.lost = 0
+		elseif result == "lost" then
+			amount = math.min(credits.Loss + credits.LossMore * account.lost, credits.LossMost)
+			account.lost += 1
+		else
+			amount = credits.Loss
+		end
+		local before = account.credits
+		pay(account, amount)
+
+		local character = living(player)
+		if character then
+			account.kit.armor = (character:GetAttribute("Armor") :: number?) or 0
+			for _, each in Config.Utility do
+				account.kit.utility[each.Name] = UtilityService.count(player, each.Name)
+			end
+		else
+			account.kit = startKit()
+		end
+		tell(player, account.credits - before)
+	end
+end
+
+function Shop.start()
+	-- From a client: Buy. To a client: Shop (their own account).
+	local folder = Shared:WaitForChild("Remotes")
+	for _, name in { "Buy", "Shop" } do
+		local remote = Instance.new("RemoteEvent")
+		remote.Name = name
+		remote.Parent = folder
+		remotes[name] = remote
+	end
+	remotes.Buy.OnServerEvent:Connect(onBuy)
+
+	WeaponService.Outfit = function(player: Player): WeaponService.Outfit?
+		local account = accounts[player]
+		return if account
+			then { weapons = account.kit.weapons, attachments = account.kit.attachments, armor = account.kit.armor }
+			else nil
+	end
+	-- What is bought can be taken off and put back while the shop is open; nothing else goes on.
+	WeaponService.MayAttach = function(player: Player, slot: string, _, name: string?): boolean
+		local account = accounts[player]
+		if not account then
+			return true
+		end
+		return open and (name == nil or (account.kit.owned[slot] ~= nil and account.kit.owned[slot][name] == true))
+	end
+	UtilityService.Supply = function(player: Player, name: string): number?
+		local account = accounts[player]
+		return if account then account.kit.utility[name] or 0 else nil
+	end
+
+	table.insert(Combat.Died, function(victim, hit)
+		local killer = hit.attacker
+		local account = killer and accounts[killer]
+		local dead = Players:GetPlayerFromCharacter(victim)
+		if killer and account and dead and dead ~= killer and accounts[dead] then
+			pay(account, Config.Credits.Kill)
+			tell(killer)
+		end
+	end)
+	Players.PlayerRemoving:Connect(function(player)
+		accounts[player] = nil
+	end)
+end
+
+-- For test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevShop:Invoke(what, ...)
+--   "state", player               their credits, kit, whether they are ready, and whether the shop is open
+--   "buy", player, kind, name, slot   as the Buy remote; returns whether it was bought
+--   "ready"                       every duelist says they are done buying
+--   "credits", player, amount     sets their credits
+function Shop.testHook()
+	local hook = Instance.new("BindableFunction")
+	hook.Name = "DevShop"
+	hook.OnInvoke = function(what: string, player: Player?, first: any, second: any, third: any): any
+		local account = player and accounts[player]
+		if what == "state" then
+			return if account
+				then { credits = account.credits, kit = account.kit, ready = account.ready, lost = account.lost, open = open }
+				else { open = open }
+		elseif what == "buy" and player then
+			local bought = buy(player, first, second, third)
+			tell(player)
+			return bought
+		elseif what == "ready" then
+			for each, theirs in accounts do
+				theirs.ready = open
+				tell(each)
+			end
+		elseif what == "credits" and account and player then
+			account.credits = first
+			tell(player)
+		end
+		return nil
+	end
+	hook.Parent = DesertFps
+end
+
+return Shop
 ]=] },
 	{ path = { "ServerStorage", "DesertFps", "Town", "TownBuilder" }, class = "ModuleScript", source = [=[
 --!strict
@@ -8569,6 +9208,11 @@ local WeaponService = require(DesertFps.Weapons.WeaponService)
 
 local UtilityService = {}
 
+-- Asked when a player's body is made: how many charges of that utility they have. Nil, or answering nil: a
+-- full set, and a used charge comes back after a while (practice). A number: that many, and none come back
+-- (the shop: they were bought).
+UtilityService.Supply = nil :: ((player: Player, name: string) -> number?)?
+
 -- The flight is worked out in steps this long.
 local STEP = 1 / 60
 -- A piece is modelled pointing along +X; this turns a frame that looks along a direction into the piece's.
@@ -8576,8 +9220,8 @@ local AIM = CFrame.Angles(0, math.pi / 2, 0)
 -- Where a dart looks for someone: any of these in the clear and they are seen.
 local SEEN_AT = { "Head", "UpperTorso", "HumanoidRootPart" }
 
--- Charges left, and how many more are on their way back.
-type Carried = { left: number, coming: number }
+-- Charges left, how many more are on their way back, and whether they were bought (none come back).
+type Carried = { left: number, coming: number, bought: boolean }
 type Device = { owner: Player, model: Model, stuckTo: BasePart, eye: Vector3, out: boolean }
 
 local carried: { [Player]: { [string]: Carried } } = {}
@@ -8761,15 +9405,17 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 	end
 
 	mine.left -= 1
-	mine.coming += 1
 	tell(player, name)
-	task.delay(what.Recharge, function()
-		if carried[player] and carried[player][name] == mine and mine.coming > 0 then
-			mine.coming -= 1
-			mine.left = math.min(what.Charges, mine.left + 1)
-			tell(player, name)
-		end
-	end)
+	if not mine.bought then
+		mine.coming += 1
+		task.delay(what.Recharge, function()
+			if carried[player] and carried[player][name] == mine and mine.coming > 0 then
+				mine.coming -= 1
+				mine.left = math.min(what.Charges, mine.left + 1)
+				tell(player, name)
+			end
+		end)
+	end
 
 	local velocity = direction.Unit * what.Speed
 	local after, hit, heading = flight(origin, velocity, what.Gravity, what.FlightMost)
@@ -8795,11 +9441,27 @@ function UtilityService.clear()
 	end
 end
 
--- A full set of charges, at every spawn.
+-- How many charges of that utility the player has left.
+function UtilityService.count(player: Player, name: string): number
+	local mine = carried[player] and carried[player][name]
+	return if mine then mine.left else 0
+end
+
+-- One more charge of that utility for the player (bought), up to what it holds.
+function UtilityService.add(player: Player, name: string)
+	local mine = carried[player] and carried[player][name]
+	if mine then
+		mine.left = math.min((Config.Utilities :: any)[name].Charges, mine.left + 1)
+		tell(player, name)
+	end
+end
+
+-- At every spawn: a full set of charges, or what the player is supplied with (UtilityService.Supply).
 local function stock(player: Player)
 	local mine = {}
 	for _, name in Config.Loadout do
-		mine[name] = { left = (Config.Utilities :: any)[name].Charges, coming = 0 }
+		local supplied = if UtilityService.Supply then UtilityService.Supply(player, name) else nil
+		mine[name] = { left = supplied or (Config.Utilities :: any)[name].Charges, coming = 0, bought = supplied ~= nil }
 	end
 	carried[player] = mine
 	for _, name in Config.Loadout do
@@ -8892,6 +9554,14 @@ local WeaponService = {}
 -- Called when a shot or a slash lands on something in the world that is not a body, before the town is asked:
 -- the first to answer true has taken the hit (the recon dart, which is knocked out).
 WeaponService.Struck = {} :: { (part: BasePart, by: Player) -> boolean }
+
+-- What a player is armed with in place of WeaponConfig.Loadout: the weapon of each slot they have, what is
+-- on each (these tables are changed as things are fitted), and how much armor.
+export type Outfit = { weapons: { [string]: string }, attachments: { [string]: Attachments.Chosen }, armor: number }
+-- Asked when a player's body is made. Nil, or answering nil: the loadout everyone has in practice. (The shop.)
+WeaponService.Outfit = nil :: ((player: Player) -> Outfit?)?
+-- Asked when a player wants something put on or taken off a weapon. Nil: anything that fits may go on.
+WeaponService.MayAttach = nil :: ((player: Player, slot: string, socket: string, name: string?) -> boolean)?
 
 -- Weapons are modelled pointing along +X; a hand holds a tool pointing along -Z.
 local AIM = CFrame.Angles(0, math.pi / 2, 0)
@@ -9078,24 +9748,32 @@ local function interruptReload(gunner: Gunner)
 	gunner.reloadEnds = nil
 end
 
+-- A slot holding that weapon, full, with those attachments on.
+local function fullSlot(weaponName: string, attachments: Attachments.Chosen): Slot
+	local weapon = Attachments.build(weaponName, attachments)
+	return { weapon = weaponName, magazine = weapon.Magazine or 0, reserve = weapon.Reserve or 0, attachments = attachments }
+end
+
 local function arm(player: Player, character: Model)
-	local loadout = WeaponConfig.Loadout :: any
-	local kept = fitted[player] or {}
-	fitted[player] = kept
-	local slots = {}
-	for _, name in WeaponConfig.Slots do
-		kept[name] = kept[name] or {}
-		local weapon = Attachments.build(loadout[name], kept[name])
-		slots[name] = {
-			weapon = loadout[name],
-			magazine = weapon.Magazine or 0,
-			reserve = weapon.Reserve or 0,
-			attachments = kept[name],
-		}
+	local outfit = if WeaponService.Outfit then WeaponService.Outfit(player) else nil
+	local loadout = if outfit then outfit.weapons else WeaponConfig.Loadout :: any
+	local kept = if outfit then outfit.attachments else fitted[player] or {}
+	if not outfit then
+		fitted[player] = kept
 	end
+	local slots = {}
+	local first: string? = nil
+	for _, name in WeaponConfig.Slots do
+		if loadout[name] then
+			kept[name] = kept[name] or {}
+			slots[name] = fullSlot(loadout[name], kept[name])
+			first = first or name
+		end
+	end
+	assert(first, "a player is armed with nothing")
 	local gunner: Gunner = {
 		slots = slots,
-		current = WeaponConfig.Slots[1],
+		current = first,
 		readyAt = 0,
 		reloads = 0,
 		walking = false,
@@ -9103,7 +9781,10 @@ local function arm(player: Player, character: Model)
 		rates = {},
 	}
 	gunners[player] = gunner
-	Combat.enlist(character, loadout.armor)
+	Combat.enlist(character, if outfit then "none" else loadout.armor)
+	if outfit then
+		character:SetAttribute("Armor", outfit.armor)
+	end
 	hold(player, gunner)
 	tell(player, gunner)
 end
@@ -9286,24 +9967,8 @@ local function onEquip(player: Player, slotName: unknown)
 end
 
 -- Puts an attachment on a socket of the weapon in a slot, or with no name takes off what is there.
-local function onAttach(player: Player, slotName: unknown, socket: unknown, name: unknown)
-	local gunner = gunners[player]
-	if typeof(slotName) ~= "string" or typeof(socket) ~= "string" or not (name == nil or typeof(name) == "string") then
-		return
-	end
-	if not (gunner and humanoidOf(player) and asks(gunner, "attach")) then
-		return
-	end
+local function fit(player: Player, gunner: Gunner, slotName: string, socket: string, name: string?)
 	local slot = gunner.slots[slotName]
-	if
-		not slot
-		or not table.find(AttachmentConfig.Sockets, socket)
-		or slot.attachments[socket] == name
-		or (name ~= nil and Attachments.fits(slot.weapon, name :: string) ~= socket)
-	then
-		tell(player, gunner) -- the client shows a fitting before it is answered: this puts it right
-		return
-	end
 	slot.attachments[socket] = name :: any
 	-- Rounds a smaller magazine cannot hold go back to the reserve.
 	local weapon = Attachments.build(slot.weapon, slot.attachments)
@@ -9319,6 +9984,30 @@ local function onAttach(player: Player, slotName: unknown, socket: unknown, name
 		hold(player, gunner)
 	end
 	tell(player, gunner)
+end
+
+-- A client asks for that.
+local function onAttach(player: Player, slotName: unknown, socket: unknown, name: unknown)
+	local gunner = gunners[player]
+	if typeof(slotName) ~= "string" or typeof(socket) ~= "string" or not (name == nil or typeof(name) == "string") then
+		return
+	end
+	if not (gunner and humanoidOf(player) and asks(gunner, "attach")) then
+		return
+	end
+	local slot = gunner.slots[slotName]
+	local may = WeaponService.MayAttach
+	if
+		not slot
+		or not table.find(AttachmentConfig.Sockets, socket)
+		or slot.attachments[socket] == name
+		or (name ~= nil and Attachments.fits(slot.weapon, name :: string) ~= socket)
+		or (may ~= nil and not may(player, slotName, socket, name :: string?))
+	then
+		tell(player, gunner) -- the client shows a fitting before it is answered: this puts it right
+		return
+	end
+	fit(player, gunner, slotName, socket, name :: string?)
 end
 
 local function onStance(player: Player, walking: unknown, aiming: unknown)
@@ -9390,6 +10079,33 @@ function WeaponService.lower(player: Player, seconds: number): boolean
 	local drawn = os.clock() + seconds + weaponOf(gunner).EquipTime - WeaponConfig.Grace
 	gunner.readyAt = math.max(gunner.readyAt, drawn)
 	pace(gunner, humanoid)
+	return true
+end
+
+-- Puts that weapon in the player's slot, full, with those attachments on, and in their hand (bought). False
+-- if they have no body to carry it.
+function WeaponService.give(player: Player, slotName: string, weaponName: string, attachments: Attachments.Chosen): boolean
+	local gunner = gunners[player]
+	if not (gunner and humanoidOf(player)) then
+		return false
+	end
+	gunner.slots[slotName] = fullSlot(weaponName, attachments)
+	gunner.current = slotName
+	gunner.aiming = false
+	interruptReload(gunner)
+	hold(player, gunner)
+	tell(player, gunner)
+	return true
+end
+
+-- Puts that attachment on that socket of the weapon in the player's slot (bought). False if it does not go there.
+function WeaponService.fit(player: Player, slotName: string, socket: string, name: string): boolean
+	local gunner = gunners[player]
+	local slot = gunner and gunner.slots[slotName]
+	if not (gunner and slot and humanoidOf(player)) or Attachments.fits(slot.weapon, name) ~= socket then
+		return false
+	end
+	fit(player, gunner, slotName, socket, name)
 	return true
 end
 
@@ -9502,6 +10218,9 @@ local Footsteps = require(Shared.Client:WaitForChild("Footsteps"))
 local SoundConfig = require(Shared:WaitForChild("Sound"):WaitForChild("SoundConfig"))
 local UtilityClient = require(Shared.Client:WaitForChild("UtilityClient"))
 local RoundClient = require(Shared.Client:WaitForChild("RoundClient"))
+local ShopClient = require(Shared.Client:WaitForChild("ShopClient"))
+local ShopConfig = require(Shared:WaitForChild("Shop"):WaitForChild("ShopConfig"))
+local HudConfig = require(Shared.Client:WaitForChild("HudConfig"))
 local AnimationPlayer = require(Shared.Client:WaitForChild("AnimationPlayer"))
 local remotes = Shared:WaitForChild("Remotes")
 
@@ -9540,7 +10259,17 @@ local viewmodel = Viewmodel.new(
 )
 local hud = Hud.new(player:WaitForChild("PlayerGui"), camera)
 hud:addKey("Attachments", "B")
-RoundClient.start(hud, camera)
+-- While a round is getting ready the line under its banner names the shop's keys, or says the player is done.
+RoundClient.start(hud, camera, function(): string?
+	local account = ShopClient.account()
+	if not account then
+		return nil
+	end
+	local key = UserInputService:GetStringForKeyCode(ShopConfig.ReadyKey)
+	return if account.ready
+		then ShopConfig.Words.Waiting
+		else string.format(ShopConfig.Words.Keys, "B", if key == "" then ShopConfig.ReadyKey.Name else key)
+end)
 local menu: any = nil -- the loadout, made further down
 local animator: any = nil -- the animations of the body the player has now, which everyone else sees
 -- What a body does with each weapon, to fetch when the body is made.
@@ -9594,6 +10323,27 @@ local function ready(): boolean
 	return weapon ~= nil and os.clock() - drawnAt >= weapon.EquipTime
 end
 
+-- What the loadout needs to know of the player's account to be a shop. Nil in practice: there is none.
+local function shopView(): LoadoutMenu.Shop?
+	local account = ShopClient.account()
+	if not (account and current) then
+		return nil
+	end
+	local carried = {}
+	for _, slot in slots do
+		carried[slot.weapon] = true
+	end
+	local character = player.Character
+	return {
+		credits = account.credits,
+		ready = account.ready,
+		owned = account.owned[current] or {},
+		carried = carried,
+		armor = (character and character:GetAttribute("Armor") :: number?) or 0,
+		utility = UtilityClient.state().left,
+	}
+end
+
 local function refresh()
 	if not current then
 		return
@@ -9620,7 +10370,7 @@ local function take(slotName: string)
 		animator:switch(weapon.Animations, "Hold")
 	end
 	if menu.shown then
-		menu:show(weapon)
+		menu:show(weapon, shopView())
 	end
 	refresh()
 end
@@ -9889,22 +10639,55 @@ local function held(state: Enum.UserInputState): boolean
 	return state == Enum.UserInputState.Begin
 end
 
--- The loadout of the weapon in hand. While it shows, the mouse picks from it and the weapon does nothing.
+-- The loadout of the weapon in hand, and in a match the shop. While it shows, the mouse picks from it and the
+-- weapon does nothing.
 menu = LoadoutMenu.new(hud.gui, function(socket: string, name: string?)
 	if current then
 		attach(current, socket, name)
 	end
 end, function()
 	menu:hide()
-end)
+end, function(kind: string, name: string)
+	if current then
+		ShopClient.buy(kind, name, current)
+	end
+end, ShopClient.ready)
 local function showLoadout(shown: boolean)
+	local account = ShopClient.account()
+	if shown and account and not account.open then
+		-- In a match it opens only while a round is getting ready.
+		hud:notice(ShopConfig.Words.Closed, HudConfig.Ink)
+		shown = false
+	end
 	if shown and current and body() and not lowered then
 		triggerHeld, aimHeld = false, false
-		menu:show(weapon)
+		menu:show(weapon, shopView())
 	else
 		menu:hide()
 	end
 end
+-- The server says something new about the player's account: what a round paid, a purchase made, the shop
+-- opened or closed.
+ShopClient.start(function(account: ShopClient.Account?)
+	if account and account.paid then
+		hud:notice(string.format(ShopConfig.Words.Paid, LoadoutMenu.money(account.paid)), HudConfig.Accent)
+	end
+	if menu.shown then
+		if (account and not account.open) or not current then
+			menu:hide()
+		else
+			menu:show(weapon, shopView())
+		end
+	end
+	RoundClient.refresh()
+end)
+ContextActionService:BindAction("DoneBuying", function(_, state)
+	local account = ShopClient.account()
+	if held(state) and account and account.open and not account.ready then
+		ShopClient.ready()
+	end
+	return Enum.ContextActionResult.Pass
+end, false, ShopConfig.ReadyKey)
 
 ContextActionService:BindAction("FireWeapon", function(_, state)
 	triggerHeld = held(state) and not menu.shown
@@ -10113,6 +10896,7 @@ end
 --   ReplicatedStorage.DesertFps.DevWeapon:Invoke("trigger" | "aim" | "walk", held)   ("equip", slot)   ("reload")
 --   ("attach", { socket = "muzzle", name = "suppressor" })   on the weapon in hand; no name takes it off
 --   ("loadout", shown)   ("utility", name) throws it   ("state") returns what the weapon is doing.
+--   ("buy", { kind = "armor", name = "light" }) asks the shop for it   ("ready") says the player is done buying.
 local function testHook()
 	if Shared:FindFirstChild("DevWeapon") or not Shared:GetAttribute("TestHooks") then
 		return
@@ -10136,6 +10920,10 @@ local function testHook()
 			showLoadout(value)
 		elseif what == "utility" then
 			return UtilityClient.use(value)
+		elseif what == "buy" and current then
+			ShopClient.buy(value.kind, value.name, current)
+		elseif what == "ready" then
+			ShopClient.ready()
 		elseif what == "state" and current then
 			return {
 				slot = current,
@@ -10143,6 +10931,8 @@ local function testHook()
 				attachments = slots[current].attachments,
 				numbers = weapon,
 				utility = UtilityClient.state(),
+				shop = ShopClient.account(),
+				menu = menu.shown,
 				marks = marks:state(),
 				sounds = Sounds.state(),
 				effects = Effects.state(),

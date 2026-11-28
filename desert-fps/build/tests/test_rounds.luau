@@ -18,6 +18,7 @@ local Config = require(ReplicatedStorage.DesertFps.Rounds.RoundConfig)
 local PlanData = require(ServerStorage.DesertFps.Plan.PlanData)
 local TownBuilder = require(ServerStorage.DesertFps.Town.TownBuilder)
 local hook = ServerStorage.DesertFps.DevRound :: BindableFunction
+local shop = ServerStorage.DesertFps.DevShop :: BindableFunction
 local damage = ServerStorage.DesertFps.DevDamage :: BindableFunction
 local state = ReplicatedStorage.DesertFps.Round
 
@@ -40,6 +41,16 @@ local function reach(name: string, most: number, round: number?): boolean
 		task.wait(0.05)
 	end
 	return false
+end
+
+-- Has both sides say they are done buying (or the buying time would run in full) and waits for the fight
+-- of that round.
+local function fight(round: number): boolean
+	if not reach("ready", Config.After + 25, round) then
+		return false
+	end
+	shop:Invoke("ready")
+	return reach("fight", Config.Go + 3, round)
 end
 
 local function rootOf(player: Player): BasePart?
@@ -97,6 +108,9 @@ if #Players:GetPlayers() < 2 * Config.TeamSize then
 end
 
 -- 1. A match starts by itself.
+if phase() == "ready" then
+	shop:Invoke("ready")
+end
 check(reach("fight", 60), "with two players a match was started without being asked")
 hook:Invoke("restart")
 check(reach("ready", 30, 1), "called off, the next match starts: round 1 is at its countdown")
@@ -120,11 +134,12 @@ end
 check(walls == 2 and curtains > 4, `the square is closed north and south: {walls} walls, {curtains} curtains over the streets`)
 check(endOf(a, "market") == "a" and endOf(b, "market") == "b", "side A stands on A's cells, side B on B's")
 check((rootOf(a) :: BasePart).Anchored and (rootOf(b) :: BasePart).Anchored, "both are held still for the countdown")
-check(healthOf(a) == 100 and healthOf(b) == 100 and a.Character:GetAttribute("Armor") > 0, "both have full health and armor")
+check(healthOf(a) == 100 and healthOf(b) == 100, "both have full health")
 check(state:GetAttribute("ScoreA") == 0 and state:GetAttribute("ScoreB") == 0, "the score is 0 : 0")
 
 -- 2. The countdown ends.
-check(reach("fight", Config.Ready + 3, 1), "the countdown ends and the fight begins")
+shop:Invoke("ready")
+check(reach("fight", Config.Go + 3, 1), "both done buying, the countdown ends and the fight begins")
 check(not (rootOf(a) :: BasePart).Anchored and not (rootOf(b) :: BasePart).Anchored, "both are let go")
 local clock = state:GetAttribute("Until") - workspace:GetServerTimeNow()
 check(clock > Config.Fight - 2 and clock <= Config.Fight, `the clock has {math.round(clock)} s on it`)
@@ -171,14 +186,14 @@ check(pieceAt(brokenAt) ~= nil, "the broken wall stands again")
 check(mended ~= nil and mended:GetAttribute("Health") == full and mended:GetAttribute("Cracks") == nil, "the damaged wall is whole again")
 
 -- 5. Time up: more health wins; level, nobody.
-reach("fight", Config.Ready + 3, 2)
-hook:Invoke("hurt", a, 80) -- armor first: A is left with less health than B
+fight(2)
+hook:Invoke("hurt", a, 80) -- A is left with less health than B
 hook:Invoke("clock", 0.5)
 check(reach("over", 3, 2), "when the time is up the round is over")
 check(state:GetAttribute("Winner") == "B" and state:GetAttribute("Reason") == "time", `B has more health left and takes it ({state:GetAttribute("Winner")}, {state:GetAttribute("Reason")})`)
 check(state:GetAttribute("ScoreA") == 1 and state:GetAttribute("ScoreB") == 1, "the score is 1 : 1")
 
-reach("fight", Config.After + Config.Ready + 20, 3)
+fight(3)
 hook:Invoke("clock", 0.5)
 check(reach("over", 3, 3), "round 3 runs out of time with nobody hurt")
 check(state:GetAttribute("Winner") == "" and state:GetAttribute("Reason") == "draw", "it is nobody's")
@@ -199,7 +214,7 @@ for index = 1, #tour do
 		ends[1] ~= nil and ends[2] ~= nil and ends[1] ~= ends[2] and inside(a :: Player, arena) and inside(b :: Player, arena),
 		`{arena}: closed by {#workspace.Arena:GetChildren() - 1} walls and curtains, the sides at ends {ends[1]} and {ends[2]}`
 	)
-	reach("fight", Config.Ready + 3, round)
+	fight(round)
 	hook:Invoke("clock", 0.3)
 	reach("over", 3, round)
 end
@@ -213,7 +228,7 @@ check(#unseen == 0, `a round was stood in each of the four other arenas ({#unsee
 hook:Invoke("arenas", { "market" }, 2)
 
 -- 7. The match is won at WinRounds, and a new one starts from nothing.
-reach("fight", Config.After + Config.Ready + 20, 8)
+fight(8)
 hook:Invoke("score", Config.WinRounds - 1, 1)
 hook:Invoke("hurt", b, 1000)
 check(reach("done", 2), "the round that takes A to the rounds to win ends the match")

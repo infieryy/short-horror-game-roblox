@@ -28,6 +28,9 @@ local Footsteps = require(Shared.Client:WaitForChild("Footsteps"))
 local SoundConfig = require(Shared:WaitForChild("Sound"):WaitForChild("SoundConfig"))
 local UtilityClient = require(Shared.Client:WaitForChild("UtilityClient"))
 local RoundClient = require(Shared.Client:WaitForChild("RoundClient"))
+local ShopClient = require(Shared.Client:WaitForChild("ShopClient"))
+local ShopConfig = require(Shared:WaitForChild("Shop"):WaitForChild("ShopConfig"))
+local HudConfig = require(Shared.Client:WaitForChild("HudConfig"))
 local AnimationPlayer = require(Shared.Client:WaitForChild("AnimationPlayer"))
 local remotes = Shared:WaitForChild("Remotes")
 
@@ -66,7 +69,17 @@ local viewmodel = Viewmodel.new(
 )
 local hud = Hud.new(player:WaitForChild("PlayerGui"), camera)
 hud:addKey("Attachments", "B")
-RoundClient.start(hud, camera)
+-- While a round is getting ready the line under its banner names the shop's keys, or says the player is done.
+RoundClient.start(hud, camera, function(): string?
+	local account = ShopClient.account()
+	if not account then
+		return nil
+	end
+	local key = UserInputService:GetStringForKeyCode(ShopConfig.ReadyKey)
+	return if account.ready
+		then ShopConfig.Words.Waiting
+		else string.format(ShopConfig.Words.Keys, "B", if key == "" then ShopConfig.ReadyKey.Name else key)
+end)
 local menu: any = nil -- the loadout, made further down
 local animator: any = nil -- the animations of the body the player has now, which everyone else sees
 -- What a body does with each weapon, to fetch when the body is made.
@@ -120,6 +133,27 @@ local function ready(): boolean
 	return weapon ~= nil and os.clock() - drawnAt >= weapon.EquipTime
 end
 
+-- What the loadout needs to know of the player's account to be a shop. Nil in practice: there is none.
+local function shopView(): LoadoutMenu.Shop?
+	local account = ShopClient.account()
+	if not (account and current) then
+		return nil
+	end
+	local carried = {}
+	for _, slot in slots do
+		carried[slot.weapon] = true
+	end
+	local character = player.Character
+	return {
+		credits = account.credits,
+		ready = account.ready,
+		owned = account.owned[current] or {},
+		carried = carried,
+		armor = (character and character:GetAttribute("Armor") :: number?) or 0,
+		utility = UtilityClient.state().left,
+	}
+end
+
 local function refresh()
 	if not current then
 		return
@@ -146,7 +180,7 @@ local function take(slotName: string)
 		animator:switch(weapon.Animations, "Hold")
 	end
 	if menu.shown then
-		menu:show(weapon)
+		menu:show(weapon, shopView())
 	end
 	refresh()
 end
@@ -415,22 +449,55 @@ local function held(state: Enum.UserInputState): boolean
 	return state == Enum.UserInputState.Begin
 end
 
--- The loadout of the weapon in hand. While it shows, the mouse picks from it and the weapon does nothing.
+-- The loadout of the weapon in hand, and in a match the shop. While it shows, the mouse picks from it and the
+-- weapon does nothing.
 menu = LoadoutMenu.new(hud.gui, function(socket: string, name: string?)
 	if current then
 		attach(current, socket, name)
 	end
 end, function()
 	menu:hide()
-end)
+end, function(kind: string, name: string)
+	if current then
+		ShopClient.buy(kind, name, current)
+	end
+end, ShopClient.ready)
 local function showLoadout(shown: boolean)
+	local account = ShopClient.account()
+	if shown and account and not account.open then
+		-- In a match it opens only while a round is getting ready.
+		hud:notice(ShopConfig.Words.Closed, HudConfig.Ink)
+		shown = false
+	end
 	if shown and current and body() and not lowered then
 		triggerHeld, aimHeld = false, false
-		menu:show(weapon)
+		menu:show(weapon, shopView())
 	else
 		menu:hide()
 	end
 end
+-- The server says something new about the player's account: what a round paid, a purchase made, the shop
+-- opened or closed.
+ShopClient.start(function(account: ShopClient.Account?)
+	if account and account.paid then
+		hud:notice(string.format(ShopConfig.Words.Paid, LoadoutMenu.money(account.paid)), HudConfig.Accent)
+	end
+	if menu.shown then
+		if (account and not account.open) or not current then
+			menu:hide()
+		else
+			menu:show(weapon, shopView())
+		end
+	end
+	RoundClient.refresh()
+end)
+ContextActionService:BindAction("DoneBuying", function(_, state)
+	local account = ShopClient.account()
+	if held(state) and account and account.open and not account.ready then
+		ShopClient.ready()
+	end
+	return Enum.ContextActionResult.Pass
+end, false, ShopConfig.ReadyKey)
 
 ContextActionService:BindAction("FireWeapon", function(_, state)
 	triggerHeld = held(state) and not menu.shown
@@ -639,6 +706,7 @@ end
 --   ReplicatedStorage.DesertFps.DevWeapon:Invoke("trigger" | "aim" | "walk", held)   ("equip", slot)   ("reload")
 --   ("attach", { socket = "muzzle", name = "suppressor" })   on the weapon in hand; no name takes it off
 --   ("loadout", shown)   ("utility", name) throws it   ("state") returns what the weapon is doing.
+--   ("buy", { kind = "armor", name = "light" }) asks the shop for it   ("ready") says the player is done buying.
 local function testHook()
 	if Shared:FindFirstChild("DevWeapon") or not Shared:GetAttribute("TestHooks") then
 		return
@@ -662,6 +730,10 @@ local function testHook()
 			showLoadout(value)
 		elseif what == "utility" then
 			return UtilityClient.use(value)
+		elseif what == "buy" and current then
+			ShopClient.buy(value.kind, value.name, current)
+		elseif what == "ready" then
+			ShopClient.ready()
 		elseif what == "state" and current then
 			return {
 				slot = current,
@@ -669,6 +741,8 @@ local function testHook()
 				attachments = slots[current].attachments,
 				numbers = weapon,
 				utility = UtilityClient.state(),
+				shop = ShopClient.account(),
+				menu = menu.shown,
 				marks = marks:state(),
 				sounds = Sounds.state(),
 				effects = Effects.state(),

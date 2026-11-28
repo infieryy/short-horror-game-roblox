@@ -3,7 +3,8 @@
 -- looks). Times are seconds, distances studs.
 -- Until there are teams, everyone but the thrower is an enemy, the target dummies too.
 return {
-	-- What every player carries until there is a shop, in the order the display lists it.
+	-- The utility there is, in the order the display lists it. In practice everyone carries a full set; in a
+	-- match a charge is bought (Shop/ShopConfig).
 	Loadout = { "recon" },
 
 	Utilities = {
@@ -17,7 +18,7 @@ return {
 			-- lost on a wall across a square, and nobody could shoot it down.
 			Model = "util_dart",
 			Size = 1.6,
-			-- A used charge comes back after Recharge.
+			-- In practice a used charge comes back after Recharge. A bought one does not.
 			Charges = 2,
 			Recharge = 25,
 			-- Throwing: the weapon is put away for ThrowTime, the dart leaves, and the weapon is drawn again.

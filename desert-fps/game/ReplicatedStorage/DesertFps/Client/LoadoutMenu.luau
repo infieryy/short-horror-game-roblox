@@ -1,11 +1,19 @@
 --!strict
--- The loadout: what is on the weapon in hand, and what else could be. A row for each socket of the weapon that
--- something fits, with a choice for each thing that fits and one for nothing. It only shows and asks: a
--- choice calls `pick`, and the weapons decide what comes of it.
+-- The loadout, and in a match the shop: what is on the weapon in hand and what else could be, and what there
+-- is to buy. A row for each socket of the weapon that something fits, with a choice for each thing that fits
+-- and one for nothing. In a match there are rows above those for a weapon, armor and utility, every choice
+-- reads its price until it is bought, and the credits and a READY button stand in the panel's corners.
+-- It only shows and asks: a choice calls `pick` or `buy`, and the weapons and the server decide what comes of it.
 -- While it shows the mouse is free, and a click beside the panel closes it.
+
+local UserInputService = game:GetService("UserInputService")
 
 local AttachmentConfig = require(script.Parent.Parent.Weapons.AttachmentConfig)
 local Attachments = require(script.Parent.Parent.Weapons.Attachments)
+local WeaponConfig = require(script.Parent.Parent.Weapons.WeaponConfig)
+local CombatConfig = require(script.Parent.Parent.Combat.CombatConfig)
+local UtilityConfig = require(script.Parent.Parent.Utility.UtilityConfig)
+local ShopConfig = require(script.Parent.Parent.Shop.ShopConfig)
 local Config = require(script.Parent.HudConfig)
 local Hud = require(script.Parent.Hud)
 
@@ -13,6 +21,20 @@ local LoadoutMenu = {}
 LoadoutMenu.__index = LoadoutMenu
 
 local Menu = Config.Menu
+local Words = ShopConfig.Words
+
+-- What the menu needs to know of the player's account to be a shop (nil: practice, everything is free).
+export type Shop = {
+	credits: number,
+	ready: boolean,
+	owned: { [string]: boolean }, -- attachments bought for the weapon in hand
+	carried: { [string]: boolean }, -- weapons the player has
+	armor: number,
+	utility: { [string]: number }, -- charges left
+}
+
+-- How a choice stands: "on" is had or fitted, "off" can be chosen, "dim" cannot (no credits for it).
+type Standing = "on" | "off" | "dim"
 
 local function padding(target: Instance, x: number, y: number)
 	local pad = Instance.new("UIPadding")
@@ -30,12 +52,35 @@ local function list(target: Instance, direction: Enum.FillDirection, gap: number
 	return layout
 end
 
+-- 2900 as "2,900".
+local function money(amount: number): string
+	local text = tostring(math.floor(amount))
+	local grouped = string.gsub(string.reverse(text), "(%d%d%d)", "%1,")
+	return (string.gsub(string.reverse(grouped), "^,", ""))
+end
+LoadoutMenu.money = money
+
+local function keyName(key: Enum.KeyCode): string
+	local name = UserInputService:GetStringForKeyCode(key)
+	return if name == "" then key.Name else name
+end
+
 -- `gui`: the display's own ScreenGui, so the menu is scaled with it. `pick(socket, name)`: the player chose
--- that attachment for that socket, or nothing for it (no name). `close()`: the player clicked beside the panel.
-function LoadoutMenu.new(gui: ScreenGui, pick: (socket: string, name: string?) -> (), close: () -> ())
+-- that attachment for that socket, or nothing for it (no name). `close()`: the player clicked beside the
+-- panel. `buy(kind, name)`: the player wants to buy that ("weapon", "armor", "utility" or "attachment").
+-- `ready()`: the player is done buying.
+function LoadoutMenu.new(
+	gui: ScreenGui,
+	pick: (socket: string, name: string?) -> (),
+	close: () -> (),
+	buy: (kind: string, name: string) -> (),
+	ready: () -> ()
+)
 	local self = setmetatable({}, LoadoutMenu)
 	self.pick = pick
+	self.buy = buy
 	self.shown = false
+	self.hint = Menu.Hint
 
 	local root = Instance.new("Frame")
 	root.Name = "Loadout"
@@ -79,12 +124,20 @@ function LoadoutMenu.new(gui: ScreenGui, pick: (socket: string, name: string?) -
 	heading.Size = UDim2.fromScale(1, 0)
 	heading.AutomaticSize = Enum.AutomaticSize.Y
 	heading.LayoutOrder = 0
-	list(heading, Enum.FillDirection.Vertical, 2)
-	self.title = Hud.label(heading, Config.Medium, Config.Font, Enum.TextXAlignment.Left)
-	local under = Hud.label(heading, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
-	under.Text = "ATTACHMENTS"
-	under.TextTransparency = Config.Dim
-	under.LayoutOrder = 1
+	local names = Instance.new("Frame")
+	names.BackgroundTransparency = 1
+	names.AutomaticSize = Enum.AutomaticSize.XY
+	list(names, Enum.FillDirection.Vertical, 2)
+	self.title = Hud.label(names, Config.Medium, Config.Font, Enum.TextXAlignment.Left)
+	self.under = Hud.label(names, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
+	self.under.TextTransparency = Config.Dim
+	self.under.LayoutOrder = 1
+	names.Parent = heading
+	-- The credits, in the corner across from the title. Only in a match.
+	self.credits = Hud.label(heading, Config.Medium, Config.Font, Enum.TextXAlignment.Right)
+	self.credits.AnchorPoint = Vector2.new(1, 0)
+	self.credits.Position = UDim2.fromScale(1, 0)
+	self.credits.TextColor3 = Config.Accent
 	heading.Parent = panel
 
 	self.rows = Instance.new("Frame")
@@ -99,15 +152,33 @@ function LoadoutMenu.new(gui: ScreenGui, pick: (socket: string, name: string?) -
 	self.about = Hud.label(panel, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
 	self.about.TextTransparency = Config.Dim
 	self.about.LayoutOrder = 2
-	self.about.Text = Menu.Hint
+	self.about.Text = self.hint
+	-- Done buying, under everything. Only in a match.
+	local done = Instance.new("TextButton")
+	done.AutoButtonColor = false
+	done.LayoutOrder = 3
+	done.AutomaticSize = Enum.AutomaticSize.XY
+	done.BorderSizePixel = 0
+	done.Font = Config.Font
+	done.TextSize = Config.Small
+	done.Text = `{Words.Ready}   {keyName(ShopConfig.ReadyKey)}`
+	padding(done, Menu.ChoicePadding.X, Menu.ChoicePadding.Y)
+	local round = Instance.new("UICorner")
+	round.CornerRadius = UDim.new(0, Menu.Corner)
+	round.Parent = done
+	done.Activated:Connect(ready)
+	done.Parent = panel
+	self.done = done
 
 	root.Parent = gui
 	self.root = root
 	return self
 end
 
-local function choice(self: any, parent: Instance, order: number, socket: string, name: string?, picked: boolean)
-	local what = if name then (AttachmentConfig.Attachments :: any)[name] else nil
+-- A choice in a row: what it reads, what the line under the panel says of it, how it stands, and what a
+-- click on it does (nothing, if nothing is given).
+local function choice(self: any, parent: Instance, order: number, text: string, about: string, standing: Standing, act: (() -> ())?)
+	local on = standing == "on"
 	local button = Instance.new("TextButton")
 	button.LayoutOrder = order
 	button.AutoButtonColor = false
@@ -115,39 +186,113 @@ local function choice(self: any, parent: Instance, order: number, socket: string
 	button.BorderSizePixel = 0
 	button.Font = Config.Font
 	button.TextSize = Config.Small
-	button.Text = string.upper(if what then what.Title else "None")
-	-- The one that is on the weapon is the town's turquoise; the rest wait, pale.
-	button.BackgroundColor3 = if picked then Config.Accent else Config.Ink
-	button.BackgroundTransparency = if picked then 0 else Menu.Choice
-	button.TextColor3 = if picked then Config.Shade else Config.Ink
+	button.Text = text
+	-- What is had or on the weapon is the town's turquoise; the rest wait, pale.
+	button.BackgroundColor3 = if on then Config.Accent else Config.Ink
+	button.BackgroundTransparency = if on then 0 else Menu.Choice
+	button.TextColor3 = if on then Config.Shade else Config.Ink
+	button.TextTransparency = if standing == "dim" then Config.Dim else 0
 	padding(button, Menu.ChoicePadding.X, Menu.ChoicePadding.Y)
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, Menu.Corner)
 	corner.Parent = button
 	button.MouseEnter:Connect(function()
-		self.about.Text = if what then what.About else "Nothing on this socket."
-		if not picked then
+		self.about.Text = about
+		if standing == "off" then
 			button.BackgroundTransparency = Menu.ChoiceUnder
 		end
 	end)
 	button.MouseLeave:Connect(function()
-		self.about.Text = Menu.Hint
-		if not picked then
+		self.about.Text = self.hint
+		if standing == "off" then
 			button.BackgroundTransparency = Menu.Choice
 		end
 	end)
-	button.Activated:Connect(function()
-		self.pick(socket, name)
-	end)
+	if act then
+		button.Activated:Connect(act)
+	end
 	button.Parent = parent
 end
 
--- Shows the loadout of a weapon. `weapon`: its numbers as it is fitted (Attachments.build).
-function LoadoutMenu.show(self: any, weapon: any)
+-- A row: a caption, and a frame for its choices.
+local function row(self: any, order: number, caption: string): Frame
+	local frame = Instance.new("Frame")
+	frame.BackgroundTransparency = 1
+	frame.Size = UDim2.fromScale(1, 0)
+	frame.AutomaticSize = Enum.AutomaticSize.Y
+	frame.LayoutOrder = order
+	local name = Hud.label(frame, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
+	name.AutomaticSize = Enum.AutomaticSize.None
+	name.Size = UDim2.fromOffset(Menu.Caption, Config.Small + 2 * Menu.ChoicePadding.Y) -- as tall as a choice
+	name.TextYAlignment = Enum.TextYAlignment.Center
+	name.TextTransparency = Config.Dim
+	name.Text = caption
+	local choices = Instance.new("Frame")
+	choices.BackgroundTransparency = 1
+	choices.Position = UDim2.fromOffset(Menu.Caption, 0)
+	choices.Size = UDim2.new(1, -Menu.Caption, 0, 0)
+	choices.AutomaticSize = Enum.AutomaticSize.Y
+	list(choices, Enum.FillDirection.Horizontal, Menu.ChoiceGap).Wraps = true
+	choices.Parent = frame
+	frame.Parent = self.rows
+	return choices
+end
+
+-- A thing to buy: bought it stands "on"; otherwise it reads its price, and can be bought if there are the
+-- credits for it.
+local function forSale(self: any, parent: Instance, order: number, title: string, about: string, price: number, had: boolean, shop: Shop, kind: string, name: string)
+	if had then
+		choice(self, parent, order, title, about, "on")
+	elseif shop.credits >= price then
+		choice(self, parent, order, `{title}   {money(price)}`, about, "off", function()
+			self.buy(kind, name)
+		end)
+	else
+		choice(self, parent, order, `{title}   {money(price)}`, about, "dim")
+	end
+end
+
+-- Shows the loadout of a weapon. `weapon`: its numbers as it is fitted (Attachments.build). `shop`: the
+-- player's account in a match; nil in practice, where there is nothing to buy and everything fits for free.
+function LoadoutMenu.show(self: any, weapon: any, shop: Shop?)
 	self.rows:ClearAllChildren()
 	list(self.rows, Enum.FillDirection.Vertical, Menu.Gap)
-	self.title.Text = string.upper(weapon.Title)
-	self.about.Text = Menu.Hint
+	local title = string.upper(weapon.Title)
+	self.title.Text = if shop then Words.Title else title
+	self.under.Text = if shop then "" else "ATTACHMENTS"
+	self.under.Visible = shop == nil
+	self.credits.Text = if shop then `{Words.Credits}   {money(shop.credits)}` else ""
+	self.hint = if shop then string.format(Words.Hint, "B") else Menu.Hint
+	self.about.Text = self.hint
+	self.done.Visible = shop ~= nil
+	if shop then
+		self.done.BackgroundColor3 = if shop.ready then Config.Accent else Config.Ink
+		self.done.BackgroundTransparency = if shop.ready then 0 else Menu.Choice
+		self.done.TextColor3 = if shop.ready then Config.Shade else Config.Ink
+	end
+
+	if shop then
+		local weapons = row(self, -30, Words.Weapons)
+		for index, each in ShopConfig.Weapons :: { any } do
+			local theirs = (WeaponConfig.Weapons :: any)[each.Name]
+			forSale(self, weapons, index, string.upper(theirs.Title), each.About, each.Price, shop.carried[each.Name] == true, shop, "weapon", each.Name)
+		end
+		local armor = row(self, -20, Words.Armor)
+		for index, each in ShopConfig.Armor :: { any } do
+			local amount = (CombatConfig.Armor :: any)[each.Name]
+			forSale(self, armor, index, `{string.upper(each.Name)} {amount}`, each.About, each.Price, shop.armor >= amount, shop, "armor", each.Name)
+		end
+		local utility = row(self, -10, Words.Utility)
+		for index, each in ShopConfig.Utility :: { any } do
+			local theirs = (UtilityConfig.Utilities :: any)[each.Name]
+			local left = shop.utility[each.Name] or 0
+			forSale(self, utility, index, `{string.upper(theirs.Title)} {left}/{theirs.Charges}`, each.About, each.Price, left >= theirs.Charges, shop, "utility", each.Name)
+		end
+		-- What follows is for the weapon in hand.
+		local heading = Hud.label(self.rows, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
+		heading.LayoutOrder = -1
+		heading.Text = `{title} ATTACHMENTS`
+	end
 
 	local rows = 0
 	for order, socket in AttachmentConfig.Sockets do
@@ -163,33 +308,28 @@ function LoadoutMenu.show(self: any, weapon: any)
 		table.sort(names)
 		rows += 1
 
-		local row = Instance.new("Frame")
-		row.BackgroundTransparency = 1
-		row.Size = UDim2.fromScale(1, 0)
-		row.AutomaticSize = Enum.AutomaticSize.Y
-		row.LayoutOrder = order
-		local caption = Hud.label(row, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
-		caption.AutomaticSize = Enum.AutomaticSize.None
-		caption.Size = UDim2.fromOffset(Menu.Caption, Config.Small + 2 * Menu.ChoicePadding.Y) -- as tall as a choice
-		caption.TextYAlignment = Enum.TextYAlignment.Center
-		caption.TextTransparency = Config.Dim
-		caption.Text = string.upper(socket)
-		local choices = Instance.new("Frame")
-		choices.BackgroundTransparency = 1
-		choices.Position = UDim2.fromOffset(Menu.Caption, 0)
-		choices.Size = UDim2.new(1, -Menu.Caption, 0, 0)
-		choices.AutomaticSize = Enum.AutomaticSize.Y
-		list(choices, Enum.FillDirection.Horizontal, Menu.ChoiceGap).Wraps = true
+		local choices = row(self, order, string.upper(socket))
 		local on = weapon.Attached[socket]
-		choice(self, choices, 0, socket, nil, on == nil)
+		choice(self, choices, 0, "NONE", "Nothing on this socket.", if on == nil then "on" else "off", function()
+			self.pick(socket, nil)
+		end)
 		for index, name in names do
-			choice(self, choices, index, socket, name, on == name)
+			local what = (AttachmentConfig.Attachments :: any)[name]
+			local label = string.upper(what.Title)
+			if on == name then
+				choice(self, choices, index, label, what.About, "on")
+			elseif not shop or shop.owned[name] then
+				choice(self, choices, index, label, what.About, "off", function()
+					self.pick(socket, name)
+				end)
+			else
+				forSale(self, choices, index, label, what.About, (ShopConfig.Attachments :: any)[name], false, shop, "attachment", name)
+			end
 		end
-		choices.Parent = row
-		row.Parent = self.rows
 	end
 	if rows == 0 then
 		local none = Hud.label(self.rows, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Left)
+		none.LayoutOrder = 99
 		none.Text = `Nothing goes on the {string.lower(weapon.Title)}.`
 	end
 
