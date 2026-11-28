@@ -8,8 +8,7 @@ return {
 	Ink = Color3.fromRGB(255, 246, 232), -- text and marks
 	Shade = Color3.fromRGB(46, 30, 40), -- the line round them, so they read over bright plaster
 	Accent = Color3.fromRGB(72, 196, 186), -- armor, and the weapon in hand: the town's turquoise
-	Head = Color3.fromRGB(255, 196, 84), -- a hit to the head
-	Harm = Color3.fromRGB(232, 84, 76), -- a kill, and being hit
+	Harm = Color3.fromRGB(232, 84, 76), -- being hit
 	-- How see-through what is not the main thing is (captions, the weapons not in hand).
 	Dim = 0.45,
 
@@ -40,8 +39,6 @@ return {
 	-- the black comes in, in Steps rings. From is how far the weapon is raised (0 to 1) when the view starts
 	-- to come in; it is all there at 1.
 	Scope = { Window = 0.74, Fuzz = 0.1, Steps = 16, From = 0.8, Color = Color3.new(0, 0, 0) },
-	-- The cross that flashes on a hit: seconds it shows, and its size.
-	HitMark = { Time = 0.18, Gap = 8, Length = 10, Thickness = 2 },
 	-- Being hit tints the screen for this long, this strongly (0 is solid colour, 1 is nothing).
 	HurtTime = 0.45,
 	HurtTint = 0.72,

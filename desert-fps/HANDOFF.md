@@ -932,7 +932,7 @@ The place is saved with this in (version 95). Backup: `backups/fps_effects_scrip
 
 **The owner's first look, and what changed.** "the vfx looks too washed out. Its like white pale yellow. I need it to be more pop! with orange effects like valorant. also make the vfx smaller, the muzzle flash emit directly from the gun barrel. Make the headshot vfx the same way with orange and red in the core rather than white washed out fx". The first version was white-hot with a yellow edge and glowed, and a glow over this town's bright walls goes white. Now: every colour is a saturated orange, amber or red and barely glows; the flash is about half the size; it starts at the end of the barrel, or of what is fitted on it (`Attachments.fitting` works that point out as `points.muzzle`, and the server's `Muzzle` mark uses it too), leans forward, and follows the barrel while it shows (`Viewmodel.muzzle`); the head hit is orange inside red.
 
-**Decisions made here.** Every number in `EffectConfig`. The hit mark on the crosshair stays, though Valorant has none: it was not part of what was asked. Body hits are red shards, as in Valorant.
+**Decisions made here.** Every number in `EffectConfig`. The hit mark on the crosshair stayed then (it was not part of what was asked); the owner later had it removed. Body hits are red shards, as in Valorant.
 
 **Not done, not verified.**
 - Not compared side by side with Valorant, only built from how its effects read. The owner has the clip.
@@ -973,7 +973,7 @@ The place is saved with this in (version 95). Backup: `backups/fps_effects_scrip
 - Other players see the holder's flash sheet; Valorant draws them a different one (its shapes are on the concept sheet).
 - The pistol's flash is the rifle's, smaller. The concept sheet has the pistols' own shapes.
 - No second player has seen these.
-- The hit mark on the crosshair is still there; Valorant has none. The owner was asked and has not answered.
+- (Done since: the hit mark on the crosshair is gone. Valorant has none, and the owner, asked whether to remove it: "Yes, remove it". `Hud.hit`, `HudConfig.HitMark` and `HudConfig.Head` were removed with it; a hit is now said by the burst on the body and the sound. Place version 103.)
 - The five sheets of the version before (134196612509295, 95683785238525, 76832780576017, 100954136247399, 71134728944059) are still on the owner's account, unused.
 
 ### Job 0: set up

@@ -498,8 +498,9 @@ remote("State").OnClientEvent:Connect(function(state: { current: string, slots: 
 		refresh()
 	end
 end)
+-- A shot of the player's landed. Nothing is drawn on the crosshair for it (the owner, asked whether to remove
+-- the mark that was, since Valorant has none: "Yes, remove it"): the burst and the sound say it.
 remote("Hit").OnClientEvent:Connect(function(zone: string, _, killed: boolean, at: Vector3?)
-	hud:hit(zone, killed)
 	if at then
 		Effects.struck(at, zone)
 	end

@@ -927,7 +927,8 @@ return Footsteps
 	{ path = { "ReplicatedStorage", "DesertFps", "Client", "Hud" }, class = "ModuleScript", source = [=[
 --!strict
 -- What the player reads off the screen: health and armor, the weapon in hand and its rounds, the crosshair,
--- the mark of a hit, being hit, and who killed whom. It only shows what it is told.
+-- being hit, and who killed whom. It only shows what it is told. A hit of the player's own is not marked
+-- here: as in Valorant, the burst on the body (Client/Effects) and the sound say it.
 
 local TweenService = game:GetService("TweenService")
 
@@ -1000,14 +1001,13 @@ local function reading(
 	return number, under
 end
 
--- Four lines round a middle point: straight for the crosshair, turned 45 degrees for the hit mark.
-local function cross(parent: Instance, shape: { Gap: number, Length: number, Thickness: number }, turned: boolean): Frame
+-- Four lines round a middle point.
+local function cross(parent: Instance, shape: { Gap: number, Length: number, Thickness: number }): Frame
 	local holder = Instance.new("Frame")
 	holder.BackgroundTransparency = 1
 	holder.AnchorPoint = Vector2.new(0.5, 0.5)
 	holder.Position = UDim2.fromScale(0.5, 0.5)
 	holder.Size = UDim2.fromOffset(0, 0)
-	holder.Rotation = if turned then 45 else 0
 	local reach = shape.Gap + shape.Length / 2
 	for _, way in { Vector2.new(1, 0), Vector2.new(-1, 0), Vector2.new(0, 1), Vector2.new(0, -1) } do
 		local line = Instance.new("Frame")
@@ -1129,7 +1129,7 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	hurt.Parent = gui
 	self.hurtTint = hurt
 
-	self.crosshair = cross(gui, Config.Crosshair, false)
+	self.crosshair = cross(gui, Config.Crosshair)
 	if Config.Crosshair.Dot then
 		local dot = Instance.new("Frame")
 		dot.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -1164,9 +1164,6 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	sightCross.Parent = gui
 	self.sightCross = sightCross
 	self.crosshairShown, self.throughOptic = true, false
-
-	self.hitMark = cross(gui, Config.HitMark, true)
-	self.hitMark.Visible = false
 
 	-- Bottom left: health, then armor.
 	local vitals = block(gui, Vector2.new(0, 1), UDim2.new(0, Config.Edge, 1, -Config.Edge), Enum.FillDirection.Horizontal, 28)
@@ -1324,23 +1321,6 @@ function Hud.addKey(self: any, title: string, key: string)
 	line.TextTransparency = Config.Dim
 end
 
--- A shot of the player's landed.
-function Hud.hit(self: any, zone: string, killed: boolean)
-	local colour = if killed then Config.Harm elseif zone == "head" then Config.Head else Config.Ink
-	for _, line in self.hitMark:GetChildren() do
-		if line:IsA("Frame") then
-			line.BackgroundColor3 = colour
-		end
-	end
-	self.hitMark.Visible = true
-	self.hitAt = os.clock()
-	task.delay(Config.HitMark.Time, function()
-		if os.clock() - self.hitAt >= Config.HitMark.Time then
-			self.hitMark.Visible = false
-		end
-	end)
-end
-
 -- The player was hit.
 function Hud.hurt(self: any)
 	self.hurtTint.BackgroundTransparency = Config.HurtTint
@@ -1384,8 +1364,7 @@ return {
 	Ink = Color3.fromRGB(255, 246, 232), -- text and marks
 	Shade = Color3.fromRGB(46, 30, 40), -- the line round them, so they read over bright plaster
 	Accent = Color3.fromRGB(72, 196, 186), -- armor, and the weapon in hand: the town's turquoise
-	Head = Color3.fromRGB(255, 196, 84), -- a hit to the head
-	Harm = Color3.fromRGB(232, 84, 76), -- a kill, and being hit
+	Harm = Color3.fromRGB(232, 84, 76), -- being hit
 	-- How see-through what is not the main thing is (captions, the weapons not in hand).
 	Dim = 0.45,
 
@@ -1416,8 +1395,6 @@ return {
 	-- the black comes in, in Steps rings. From is how far the weapon is raised (0 to 1) when the view starts
 	-- to come in; it is all there at 1.
 	Scope = { Window = 0.74, Fuzz = 0.1, Steps = 16, From = 0.8, Color = Color3.new(0, 0, 0) },
-	-- The cross that flashes on a hit: seconds it shows, and its size.
-	HitMark = { Time = 0.18, Gap = 8, Length = 10, Thickness = 2 },
 	-- Being hit tints the screen for this long, this strongly (0 is solid colour, 1 is nothing).
 	HurtTime = 0.45,
 	HurtTint = 0.72,
@@ -8890,8 +8867,9 @@ remote("State").OnClientEvent:Connect(function(state: { current: string, slots: 
 		refresh()
 	end
 end)
+-- A shot of the player's landed. Nothing is drawn on the crosshair for it (the owner, asked whether to remove
+-- the mark that was, since Valorant has none: "Yes, remove it"): the burst and the sound say it.
 remote("Hit").OnClientEvent:Connect(function(zone: string, _, killed: boolean, at: Vector3?)
-	hud:hit(zone, killed)
 	if at then
 		Effects.struck(at, zone)
 	end

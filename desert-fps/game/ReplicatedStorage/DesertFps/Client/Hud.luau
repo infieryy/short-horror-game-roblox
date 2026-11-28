@@ -1,6 +1,7 @@
 --!strict
 -- What the player reads off the screen: health and armor, the weapon in hand and its rounds, the crosshair,
--- the mark of a hit, being hit, and who killed whom. It only shows what it is told.
+-- being hit, and who killed whom. It only shows what it is told. A hit of the player's own is not marked
+-- here: as in Valorant, the burst on the body (Client/Effects) and the sound say it.
 
 local TweenService = game:GetService("TweenService")
 
@@ -73,14 +74,13 @@ local function reading(
 	return number, under
 end
 
--- Four lines round a middle point: straight for the crosshair, turned 45 degrees for the hit mark.
-local function cross(parent: Instance, shape: { Gap: number, Length: number, Thickness: number }, turned: boolean): Frame
+-- Four lines round a middle point.
+local function cross(parent: Instance, shape: { Gap: number, Length: number, Thickness: number }): Frame
 	local holder = Instance.new("Frame")
 	holder.BackgroundTransparency = 1
 	holder.AnchorPoint = Vector2.new(0.5, 0.5)
 	holder.Position = UDim2.fromScale(0.5, 0.5)
 	holder.Size = UDim2.fromOffset(0, 0)
-	holder.Rotation = if turned then 45 else 0
 	local reach = shape.Gap + shape.Length / 2
 	for _, way in { Vector2.new(1, 0), Vector2.new(-1, 0), Vector2.new(0, 1), Vector2.new(0, -1) } do
 		local line = Instance.new("Frame")
@@ -202,7 +202,7 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	hurt.Parent = gui
 	self.hurtTint = hurt
 
-	self.crosshair = cross(gui, Config.Crosshair, false)
+	self.crosshair = cross(gui, Config.Crosshair)
 	if Config.Crosshair.Dot then
 		local dot = Instance.new("Frame")
 		dot.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -237,9 +237,6 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	sightCross.Parent = gui
 	self.sightCross = sightCross
 	self.crosshairShown, self.throughOptic = true, false
-
-	self.hitMark = cross(gui, Config.HitMark, true)
-	self.hitMark.Visible = false
 
 	-- Bottom left: health, then armor.
 	local vitals = block(gui, Vector2.new(0, 1), UDim2.new(0, Config.Edge, 1, -Config.Edge), Enum.FillDirection.Horizontal, 28)
@@ -395,23 +392,6 @@ function Hud.addKey(self: any, title: string, key: string)
 	line.LayoutOrder = 100
 	line.Text = `{string.upper(title)}   {key}`
 	line.TextTransparency = Config.Dim
-end
-
--- A shot of the player's landed.
-function Hud.hit(self: any, zone: string, killed: boolean)
-	local colour = if killed then Config.Harm elseif zone == "head" then Config.Head else Config.Ink
-	for _, line in self.hitMark:GetChildren() do
-		if line:IsA("Frame") then
-			line.BackgroundColor3 = colour
-		end
-	end
-	self.hitMark.Visible = true
-	self.hitAt = os.clock()
-	task.delay(Config.HitMark.Time, function()
-		if os.clock() - self.hitAt >= Config.HitMark.Time then
-			self.hitMark.Visible = false
-		end
-	end)
 end
 
 -- The player was hit.
