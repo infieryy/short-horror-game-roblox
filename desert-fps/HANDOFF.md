@@ -150,7 +150,7 @@ Renders for reference: `assets/out/preview.png`, `compare.png` (next to the conc
 ## 5. Known flaws and open decisions
 
 **Not verified anywhere**
-- Game code so far: the graybox builder, destruction, and the shooting for rifle, pistol and knife (see "The shooting, and the weapon animations"). No round logic, no shop.
+- Game code so far: the graybox builder, destruction, and the shooting for rifle, pistol and knife (see "The shooting, and the weapon animations"). Rounds are in (see "The duel: rounds, first to 7"); no shop.
 - `assets/run.py` does not repaint identically on another machine (see the status notes below).
 
 **Flaws**
@@ -169,7 +169,7 @@ Renders for reference: `assets/out/preview.png`, `compare.png` (next to the conc
 **Not built yet**
 - Kit pieces still missing: a tower roof, round-topped parapets, curved and walled stairs, the other ladder styles.
 - Map edge: the sky and the town wall are done; background cards, a sandstorm and the ground outside the wall are not.
-- Attachments, more weapons, armor, the frag and flash grenades.
+- More weapons, a shop (buying guns, attachments, utility and armor), the frag and flash grenades, 2v2, streaks and events.
 
 ## 6. What to do next
 
@@ -374,7 +374,7 @@ The owner, going to bed: "finish this entire map structure by structure... Do it
 - Rubble does not hurt anyone, and a player standing on a roof that falls just drops.
 - All roofs but six cannot be reached; what is on them is to be looked at.
 - Collapse was tested on two houses, not on every building. The large buildings were not shot at all.
-- Water still does not slow anyone. Arena barriers, rounds and team spawns are not built.
+- Water still does not slow anyone. (Arena barriers, rounds and spawns at each end came later: see "The duel: rounds, first to 7".)
 - The low-detail meshes every piece has are still not used.
 
 | The 44 houses | | | | | | | |
@@ -975,6 +975,65 @@ The place is saved with this in (version 95). Backup: `backups/fps_effects_scrip
 - No second player has seen these.
 - (Done since: the hit mark on the crosshair is gone. Valorant has none, and the owner, asked whether to remove it: "Yes, remove it". `Hud.hit`, `HudConfig.HitMark` and `HudConfig.Head` were removed with it; a hit is now said by the burst on the body and the sound. Place version 103.)
 - The five sheets of the version before (134196612509295, 95683785238525, 76832780576017, 100954136247399, 71134728944059) are still on the owner's account, unused.
+
+### The duel: rounds, first to 7 (2026-11-28)
+
+Asked what to build next, the owner was offered the 1v1 round loop with two defaults (first to 5; time up goes to whoever has more health) and answered: "Begin", "I like your defaults, but make it first to 7".
+
+**The outcome.** Two players in a server are drawn into a match without being asked. Alone, it is practice as before.
+
+| Phase | What happens |
+|---|---|
+| practice | Fewer than two players: the practice spawn, the three dummies, a 3 s respawn, broken pieces stand up again after 30 s (`DevConfig`) |
+| ready, 5 s | The arena is closed, the whole town is stood up again, darts are cleared. Both get a new body at their own end with full health, armor, rounds and darts, and are held there: they can look round but not move, shoot or throw |
+| fight, 90 s | Until one side is down. Time up: more health wins, then more armor, else nobody. What is broken stays broken |
+| over, 4 s | The result shows; then the next round, the sides at the other ends |
+| done, 8 s | The first to 7 rounds has won. Then both go to the back of the line and the next match starts (with two players, a rematch) |
+
+- **The arena** is the Market Square band of the plan (`PlanData.towns.town.arenas.market`): an unseen wall 80 studs high along its north and south sides (bodies stop, shots pass), and a turquoise curtain over each of the 14 runs of street cells the plan closes. The spawn cells are the plan's (`spawn_a`, `spawn_b`). Each side faces the way it can see furthest from its spot, found with 16 rays at eye height: facing the middle of the arena had the west side staring at a house wall a stride away.
+- **Someone leaving** gives the match to the other side ("OPPONENT LEFT"), who goes back to practice.
+- **A third player** waits on the bench: no body, a camera above the arena, "WAITING FOR THE NEXT DUEL". Written, never run.
+- **The screen**: top middle, the player's rounds (turquoise), the clock, the other side's rounds (red), and "ROUND 3   FIRST TO 7" under them. Above the crosshair a banner: "ROUND 3" through the countdown, "FIGHT", then "ROUND WON" / "ROUND LOST" / "DRAW" with the reason under it, and "VICTORY" / "DEFEAT" with the score.
+
+**How it is made.**
+- `ServerStorage Rounds/Rounds.luau` runs it: one loop, `train()` or `play(teams)`, a round is `round(m)`. It gives out the bodies itself (`Players.CharacterAutoLoads` is off, in the place and at start). It is written for sides of `RoundConfig.TeamSize`; only 1 has been run.
+- `Rounds/Arena.luau` closes an arena from the plan and works out the spots.
+- `ReplicatedStorage Rounds/RoundConfig.luau` has every number and every word.
+- Clients read the duel from attributes on `ReplicatedStorage.DesertFps.Round` (`Phase`, `Until`, `Round`, `ScoreA`, `ScoreB`, `Arena`, `Winner`, `Reason`, `View`) and their own `Team` attribute; `Client/RoundClient.luau` shows it through three new `Hud` calls (`setDuel`, `setClock`, `setBanner`).
+- New in what was there: `Structure.restore()` stands every piece up again that is down, cracked or damaged, and clears rubble (a collapse still running is stopped); `Structure.setRebuild` turns the dev rebuild off for a match; `Dummies.stop()`; `WeaponService.setSafe(on)` (no shot, no throw); `UtilityService.clear()`.
+- `DevConfig` is now "what practice is like". `TestHooks` adds `ServerStorage.DesertFps.DevRound` (state, hurt, clock, score, arenas, restart).
+
+**Tested** in a two-player playtest in Studio (`multiplayer_playtest`), place version 106.
+- `build/tests/test_rounds.luau`, on the server: 42 of 42. It covers the table above, the town standing again between rounds (one wall shot to nothing, one cracked), the score, the ends changing, time up with more health and with nothing between them, a round stood in each of the other four arenas, and the match ending at 7 with a new one from 0 : 0.
+- By a player's own weapon: 6 rifle rounds from 24 studs killed the other player and the round went to the shooter. During the countdown a held trigger fired nothing (25 rounds before and after), a dart throw was refused and the body did not move.
+- A player walking at a closed street stopped 1 stud short of the line.
+- One player leaving: "done, A, left", then practice with the dummies back.
+- Looked at on a player's screen: `Documents/desert-fps/recordings/fps-maxxing-duel-round-20261128.mp4` (a round from the countdown to "ROUND WON"), `rounds-curtain.png` (a closed street).
+- Alone in practice, after it all: `test_attachments` 38, `test_utility` 15, `test_effects` 6, `test_sound` 17, `test_marks` 11, `test_weapons` 6, and on the server `test_wallbang` 15. Nothing wrong in any.
+- Backup: `backups/fps_duel_rounds_scripts_kit_animations.rbxm`. `build/12_players.luau` is the one setting of the place itself (`Players.CharacterAutoLoads` off).
+
+**Decisions made without the owner. Say if any should change.**
+- The countdown is 5 s, a round 90 s, the result shows 4 s, a match result 8 s.
+- The sides change ends every round, because the town is not mirrored.
+- After a match the same two play again. There is no lobby, no queue screen and no matchmaking.
+- Only the Market Square is in the rotation, as offered. The other four arenas close and spawn correctly (the test stands a round in each) and nobody has fought in them. `RoundConfig.Arenas` takes them: `{ "market", "teahouse", "dyeworks", "cistern", "courtyard" }` moves the duel on every `RoundsEach` (2) rounds.
+- The curtain is a flat see-through turquoise slab, not a painted piece. At 0.72 see-through it could not be made out; it is 0.45.
+
+**Not done, not verified.**
+- No two people have played it. Both players were on this PC, driven by script.
+- No buy phase, shop, credits or armor choice: everyone has the same rifle, pistol, knife, heavy armor and two darts every round.
+- No sounds for the countdown, the start or the end of a round.
+- A dead player watches their own body until the next round. In 1v1 that is 4 s.
+- A draw is replayed as the next round with no limit: two players who never fight never finish.
+- 2v2 (`TeamSize = 2`): the plan has two spawn cells a side and the code is written for it, but friendly fire, telling friend from foe (a dart outlines everyone but its thrower) and watching a teammate after dying are not built.
+- The bench was never looked at.
+- A roof inside the arena that reaches over the line: the wall is 80 studs high, so nobody jumps it; not walked.
+- `Players.RespawnTime` is still set by `Combat.start` and no longer does anything.
+
+Notes for the next session:
+- A match starts a second or two after both players are in, before a test can be started. `DevRound:Invoke("restart")` calls it off and the next begins from nothing.
+- In a multiplayer playtest the players' windows are both titled "Place1 - Roblox Studio" and `capture_screenshot` returns a 24 pixel icon for them. ffmpeg takes them by handle: `-f gdigrab -i hwnd=0x<MainWindowHandle>`, the same crop as the main window.
+- Four Studio processes leave about 500 MB free on this PC. End the playtest as soon as the pictures are taken.
 
 ### Job 0: set up
 1. Check out branch `claude/stoic-faraday-5tm9kr` and pull.

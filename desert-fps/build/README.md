@@ -15,6 +15,7 @@ The place can be rebuilt from an empty baseplate by running these in order, in S
 | 9 | `09_graybox_town.luau` | Builds the compact town (plan v2) as gray boxes in `Workspace.Graybox_town`, west of the old town |
 | 10 | `10_build_town.luau` | Builds the whole compact town from its recipes: every building and house, the street dressing and the town wall in `Workspace.Buildings`, paving in `Workspace.TownGround`, unseen walls behind the town wall in `Workspace.TownEdge`. Of the gray boxes only the slab is left. Players spawn in front of the Tea House. About 2 seconds |
 | 11 | `11_import_animations.luau` | Loads the twenty weapon animations into `ReplicatedStorage.DesertFpsAnimations`. Copy `animations/*.rbxmx` into Studio's content folder first (the script says where) |
+| 12 | `12_players.luau` | Turns off Roblox giving a body to whoever joins: the duel gives them out (`Rounds/Rounds`) |
 
 `tests/time_market_routes.luau` runs on the server during a playtest. It walks bots along the planner's Market Square routes and writes the timings to the `RouteTiming` attribute on Workspace. `tests/time_all_routes.luau` does the same for every zone and writes a summary to `RouteSummary`.
 
@@ -41,6 +42,8 @@ The place can be rebuilt from an empty baseplate by running these in order, in S
 `tests/test_effects.luau` runs on the client during a playtest, with `DevConfig.TestHooks` and `DevConfig.Dummies` on, from a fresh spawn. It returns 6 checks that should all start "ok": the flash, the tracer, the wisp of a suppressed shot, the spark where a shot lands, and the bursts of a body hit and a head hit are each shown when they should be. It cannot tell how they look.
 
 `measure_sounds.py` measures a recording of sounds played one after another (how many events, how long, how bright each is). It was used to choose the sounds: see "Sound" in `HANDOFF.md`.
+
+`tests/test_rounds.luau` runs on the server of a playtest with two players (`multiplayer_playtest`), with `DevConfig.TestHooks` on. It calls the match under way off, watches the next from its first moment and returns 42 checks that should all start "ok": the arena closing, both sides at their ends and held for the countdown, a kill and time up deciding a round, the town standing again between rounds, a round in each of the plan's arenas, and the match ending at `RoundConfig.WinRounds`. It takes about two minutes: start it in a `task.spawn` and read the result from `shared`.
 
 `pack_tests.py` packs every `tests/test_*.luau` into `out/Tests.rbxmx` as modules, so a test can be run without pasting it: import the file into ReplicatedStorage of the running server of a playtest and `require` the test on the side it runs on.
 
