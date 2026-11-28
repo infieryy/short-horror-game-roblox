@@ -45,6 +45,10 @@ The place can be rebuilt from an empty baseplate by running these in order, in S
 
 `tests/test_rounds.luau` runs on the server of a playtest with two players (`multiplayer_playtest`), with `DevConfig.TestHooks` on. It calls the match under way off, watches the next from its first moment and returns 42 checks that should all start "ok": the arena closing, both sides at their ends and held for the countdown, a kill and time up deciding a round, the town standing again between rounds, a round in each of the plan's arenas, and the match ending at `RoundConfig.WinRounds`. It takes about two minutes: start it in a `task.spawn` and read the result from `shared`.
 
+`tests/test_shop.luau` runs on the server of a playtest with two players, with `DevConfig.TestHooks` on. It returns 51 checks that should all start "ok": what a match starts with, what is bought and refused and what it costs, the pay for each way a round can go, who keeps what, and how long the buying lasts. About a minute and a half: start it in a `task.spawn`.
+
+`tests/test_duel_screen.luau` runs on a client of a two-player playtest, on both at once, and reads what the player's own screen says through one round: 11 checks. Something else has to end the round (`DevRound`'s "hurt" on the server). It is the only test that sees the loser's screen.
+
 `pack_tests.py` packs every `tests/test_*.luau` into `out/Tests.rbxmx` as modules, so a test can be run without pasting it: import the file into ReplicatedStorage of the running server of a playtest and `require` the test on the side it runs on.
 
 `tests/measure_views.luau` runs on the client during a playtest. It stands the player at seven viewpoints and returns draw calls, triangles on screen, drawing time and frames a second for each. Set the graphics level by hand first.

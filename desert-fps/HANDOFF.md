@@ -150,7 +150,7 @@ Renders for reference: `assets/out/preview.png`, `compare.png` (next to the conc
 ## 5. Known flaws and open decisions
 
 **Not verified anywhere**
-- Game code so far: the graybox builder, destruction, and the shooting for rifle, pistol and knife (see "The shooting, and the weapon animations"). Rounds are in (see "The duel: rounds, first to 7"); no shop.
+- Game code so far: the graybox builder, destruction, and the shooting for rifle, pistol and knife (see "The shooting, and the weapon animations"). Rounds and the shop are in (see "The duel: rounds, first to 7" and "The shop: a buy phase before every round").
 - `assets/run.py` does not repaint identically on another machine (see the status notes below).
 
 **Flaws**
@@ -169,7 +169,7 @@ Renders for reference: `assets/out/preview.png`, `compare.png` (next to the conc
 **Not built yet**
 - Kit pieces still missing: a tower roof, round-topped parapets, curved and walled stairs, the other ladder styles.
 - Map edge: the sky and the town wall are done; background cards, a sandstorm and the ground outside the wall are not.
-- More weapons, a shop (buying guns, attachments, utility and armor), the frag and flash grenades, 2v2, streaks and events.
+- More weapons, the frag and flash grenades, 2v2, streaks and events.
 
 ## 6. What to do next
 
@@ -985,7 +985,7 @@ Asked what to build next, the owner was offered the 1v1 round loop with two defa
 | Phase | What happens |
 |---|---|
 | practice | Fewer than two players: the practice spawn, the three dummies, a 3 s respawn, broken pieces stand up again after 30 s (`DevConfig`) |
-| ready, 5 s | The arena is closed, the whole town is stood up again, darts are cleared. Both get a new body at their own end with full health, armor, rounds and darts, and are held there: they can look round but not move, shoot or throw |
+| ready, 5 s (20 s since the shop) | The arena is closed, the whole town is stood up again, darts are cleared. Both get a new body at their own end with full health, armor, rounds and darts, and are held there: they can look round but not move, shoot or throw |
 | fight, 90 s | Until one side is down. Time up: more health wins, then more armor, else nobody. What is broken stays broken |
 | over, 4 s | The result shows; then the next round, the sides at the other ends |
 | done, 8 s | The first to 7 rounds has won. Then both go to the back of the line and the next match starts (with two players, a rematch) |
@@ -1021,7 +1021,7 @@ Asked what to build next, the owner was offered the 1v1 round loop with two defa
 
 **Not done, not verified.**
 - No two people have played it. Both players were on this PC, driven by script.
-- No buy phase, shop, credits or armor choice: everyone has the same rifle, pistol, knife, heavy armor and two darts every round.
+- (Done since: the buy phase and the shop. See the next section.)
 - No sounds for the countdown, the start or the end of a round.
 - A dead player watches their own body until the next round. In 1v1 that is 4 s.
 - A draw is replayed as the next round with no limit: two players who never fight never finish.
@@ -1034,6 +1034,56 @@ Notes for the next session:
 - A match starts a second or two after both players are in, before a test can be started. `DevRound:Invoke("restart")` calls it off and the next begins from nothing.
 - In a multiplayer playtest the players' windows are both titled "Place1 - Roblox Studio" and `capture_screenshot` returns a 24 pixel icon for them. ffmpeg takes them by handle: `-f gdigrab -i hwnd=0x<MainWindowHandle>`, the same crop as the main window.
 - Four Studio processes leave about 500 MB free on this PC. End the playtest as soon as the pictures are taken.
+
+### The shop: a buy phase before every round (2026-11-28)
+
+Offered next after the rounds ("the buy phase and shop: credits per round, buying guns, attachments, utility and armor before each round"), the owner: "Yes, build it". No prices or rules were given, so they are Valorant's, the game's reference, cut down to what this game has. Every number is in `ReplicatedStorage Shop/ShopConfig.luau`.
+
+**The outcome.** In a match nobody is handed a rifle any more.
+
+| | |
+|---|---|
+| A match starts with | 800 credits, a pistol and a knife. No armor, no dart |
+| A round pays | 3,000 for a win. 1,900 for a loss, 500 more for each loss in a row before it, up to 2,900. 200 for a kill. A round nobody won pays both 1,900. Nobody holds more than 9,000 |
+| To buy | Rifle 2,900. Light armor (25) 400, heavy (50) 1,000. Recon dart 300 each, two at most. Attachments 150 to 400, for the weapon in hand |
+| When | Only while the round is getting ready, at the spawn. That lasts 20 s; when both have said they are done (F, or READY in the menu) it is cut to the 3 s countdown |
+| Kept | Whoever is alive when a round ends keeps everything as it is: weapons with what is on them, armor as worn as it is, unused darts. Whoever died is back to a pistol and a knife |
+| Not as before | A bought dart does not come back after it is thrown (in practice a charge comes back after 25 s). An attachment that is bought can be taken off and put back for nothing while the shop is open; nothing can be fitted during the fight |
+
+- **The menu** is the loadout (B) grown into a shop: BUY and the credits at its top, rows for the weapon, armor and utility, then the attachments of the weapon in hand, each reading its price until it is bought. What is had is turquoise; what cannot be paid for is dimmed. In the fight B says "THE SHOP IS CLOSED". The menu closes itself when the fight begins.
+- **On screen**: under the round's banner "B  BUY     F  READY", then "READY: WAITING FOR THE OTHER SIDE"; "+3,200 CREDITS" under the crosshair when a round has paid; an empty slot is not listed among the weapons.
+- **Practice is as it was**: rifle, pistol, knife, heavy armor, two darts that come back, every attachment free at any time.
+
+**How it is made.**
+- `ServerStorage Shop/Shop.luau` keeps an account for each duelist for the length of a match (credits, the kit they carry into the next round, losses in a row, whether they are done buying) and decides every purchase. `Rounds` opens the accounts, opens and closes the shop round the getting ready, and has each round settled (`Shop.settle`: pay, and who keeps what).
+- The weapons and the utility ask it when a body is made: `WeaponService.Outfit` (the weapon of each slot, what is on each, how much armor), `WeaponService.MayAttach`, `UtilityService.Supply`. With no account they answer nothing and it is practice. New on the weapons: `give` (a bought weapon, in the hand at once) and `fit`; on the utility: `count`, `add`.
+- A client asks with the `Buy` remote and is told its own account, and nobody else's, with `Shop`. `Client/ShopClient.luau` holds it; `Client/LoadoutMenu.luau` shows it.
+- `RoundConfig.Ready` is now 20 and `Go` 3.
+- `TestHooks` adds `ServerStorage.DesertFps.DevShop` (state, buy, ready, credits); `DevRound`'s "hurt" takes who did it; `DevWeapon` has "buy" and "ready".
+
+**A bug of the section above, found here and fixed.** The loser's banner read nothing. "TIME UP: LESS HEALTH LEFT" had been added to `RoundConfig.Words` under the key `Lost`, which "ROUND LOST" already had, and the banner was given a table for its text. It was so in place versions 106 and 107; every server test passed, and the one screen looked at after that change was the winner's. The key is `ReasonsLost` now, and `build/tests/test_duel_screen.luau` reads both players' screens.
+
+**Tested** in two-player playtests in Studio, place version 108.
+- `test_shop.luau`, on the server: 51 of 51. What a match starts with; what is bought, refused and what it costs; nothing bought in the fight; the pay for a win, a loss, a second loss in a row, a kill and a round nobody won; the most anyone holds; who keeps what; the countdown after both are done (3.0 s) and the whole buying time with nobody done (20 s); a new match from 800.
+- `test_rounds.luau`: 42 of 42 again, with the shop in.
+- `test_duel_screen.luau`, on both clients through one round: 11 of 11 on each. The loser read "ROUND LOST", the winner "ROUND WON", both "1 : 1".
+- From a player's own screen, through the real remote: light armor, a dart, the rifle and a scope bought, credits 4,000 to 0, the rifle with its scope in hand. The dart thrown in the fight had not come back 27 s later.
+- Alone in practice: `test_attachments` 38, `test_utility` 15, `test_effects` 6, `test_sound` 17, `test_marks` 11, `test_weapons` 6, `test_wallbang` 15.
+- For the owner: `Documents/desert-fps/recordings/fps-maxxing-buy-phase-20261128.mp4`, `shop-rifle.png`. Backup: `backups/fps_duel_shop_scripts_kit_animations.rbxm`.
+
+**Decisions made without the owner. Say if any should change.**
+- Every price and every pay, and the 20 s to buy.
+- Dying loses everything, as in Valorant. In a 1v1 the loser of a round always died, so the winner starts the next round ahead; the pay for losing in a row is what answers it.
+- Attachments go with the weapon they were bought for.
+- Nothing can be sold back. A mistaken click costs what it costs.
+- The shop does not open by itself: B opens it.
+
+**Not done, not verified.**
+- No two people have played it, so nothing here says whether the prices make a good match. With one rifle and one pistol the choices are few.
+- The menu was looked at on a screen 385 pixels high, where it fills the height. Not looked at on a phone or at full size.
+- No sound for a purchase or for one refused.
+- The weapon of a dead player cannot be picked up.
+- More weapons, the frag and flash grenades, 2v2, streaks and events.
 
 ### Job 0: set up
 1. Check out branch `claude/stoic-faraday-5tm9kr` and pull.
