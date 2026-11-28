@@ -17,6 +17,8 @@ local Arena = {}
 export type Site = {
 	key: string,
 	title: string,
+	-- Its cells in the plan: { row0, column0, row1, column1 }, both ends in.
+	rect: { number },
 	-- Where each side stands, on the street, looking into the arena: one for each spawn cell of the plan.
 	spots: { A: { CFrame }, B: { CFrame } },
 	-- Where someone with no body watches from, and a part in the middle to load the town round.
@@ -202,6 +204,7 @@ function Arena.close(key: string): Site
 	local site: Site = {
 		key = key,
 		title = arena.name,
+		rect = rect,
 		spots = { A = spots(arena.spawn_a), B = spots(arena.spawn_b) },
 		view = CFrame.lookAt(from, middle),
 		focus = focus,

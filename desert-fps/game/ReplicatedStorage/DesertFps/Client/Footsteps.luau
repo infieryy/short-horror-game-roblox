@@ -23,8 +23,19 @@ local gaits: { [Model]: Gait } = {}
 local me: Player? = nil
 
 local function step(dt: number)
+	-- Every player's body, and every bot's (the server keeps those in one folder).
+	local bodies: { { player: Player?, character: Model? } } = {}
 	for _, player in Players:GetPlayers() do
-		local character = player.Character
+		table.insert(bodies, { player = player, character = player.Character })
+	end
+	local bots = workspace:FindFirstChild("Bots")
+	for _, model in if bots then bots:GetChildren() else {} do
+		if model:IsA("Model") then
+			table.insert(bodies, { player = nil, character = model })
+		end
+	end
+	for _, each in bodies do
+		local player, character = each.player, each.character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart")
 		if not (character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart")) then

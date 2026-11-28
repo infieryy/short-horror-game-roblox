@@ -47,10 +47,15 @@ return {
 	-- back from its middle (as a share of its shorter side).
 	Bench = { Height = 90, Back = 0.9 },
 
-	-- What the screen says. %d is the round's number, or the rounds to win.
+	-- The key that asks for a duel against a bot, in practice, and leaves one.
+	BotKey = Enum.KeyCode.P,
+
+	-- What the screen says. %d is the round's number, or the rounds to win; %s is a key.
 	Words = {
 		Practice = "PRACTICE",
 		NoOpponent = "WAITING FOR AN OPPONENT",
+		DuelBot = "%s  DUEL A BOT",
+		LeaveBot = "%s  LEAVE",
 		Bench = "WAITING FOR THE NEXT DUEL",
 		Round = "ROUND %d",
 		FirstTo = "FIRST TO %d",

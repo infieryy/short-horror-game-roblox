@@ -61,7 +61,8 @@ end
 
 local function tell(player: Player, paid: number?)
 	local account = accounts[player]
-	if player.Parent ~= Players then
+	-- A bot (Bot/Bot) has an account like a player's, and no client to tell of it.
+	if typeof(player) ~= "Instance" or player.Parent ~= Players then
 		return
 	end
 	remotes.Shop:FireClient(player, if account
@@ -159,6 +160,27 @@ local function onBuy(player: Player, kind: unknown, name: unknown, slot: unknown
 		buy(player, kind, name, slot :: string?)
 	end
 	tell(player) -- whatever came of it: the client shows what the server has
+end
+
+-- For a bot, which buys without a client: one purchase, as the Buy remote asks for one. Returns whether it
+-- was made.
+Shop.buy = buy
+
+-- A bot is done buying.
+function Shop.done(who: any)
+	local account = accounts[who]
+	if account then
+		account.ready = open
+	end
+end
+
+-- Someone's credits and kit, to read. Nil if they have no account.
+function Shop.account(who: any): { credits: number, kit: Kit }?
+	return accounts[who]
+end
+
+function Shop.isOpen(): boolean
+	return open
 end
 
 -- Opens an account for each of a match's players: the starting credits and kit.
@@ -268,8 +290,13 @@ function Shop.start()
 	table.insert(Combat.Died, function(victim, hit)
 		local killer = hit.attacker
 		local account = killer and accounts[killer]
-		local dead = Players:GetPlayerFromCharacter(victim)
-		if killer and account and dead and dead ~= killer and accounts[dead] then
+		local dead = nil
+		for each in accounts do
+			if (each :: any).Character == victim then
+				dead = each
+			end
+		end
+		if killer and account and dead and dead ~= killer then
 			pay(account, Config.Credits.Kill)
 			tell(killer)
 		end

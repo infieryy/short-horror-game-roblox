@@ -29,8 +29,8 @@ UtilityService.Supply = nil :: ((player: Player, name: string) -> number?)?
 -- Called when a grenade is thrown, with who threw it, its name, the legs of its flight (Utility/Flight) and
 -- where it will go off. (The bot, which has to see one coming.)
 UtilityService.Thrown = {} :: { (by: any, name: string, legs: { Flight.Leg }, ends: Vector3) -> () }
--- Called with each pulse of a dart: whose it is, and whom it saw.
-UtilityService.Seen = {} :: { (owner: any, seen: { Model }) -> () }
+-- Called with each pulse of a dart: whose it is, whom it saw, and where its eye is.
+UtilityService.Seen = {} :: { (owner: any, seen: { Model }, eye: Vector3) -> () }
 -- Called when a flash blinds someone: who, and for how many seconds.
 UtilityService.Blinded = {} :: { (victim: Model, seconds: number) -> () }
 
@@ -60,7 +60,8 @@ end
 
 local function tell(player: Player, name: string)
 	local mine = carried[player] and carried[player][name]
-	if mine then
+	-- A bot (Bot/Bot) carries utility like a player, and has no client to tell.
+	if mine and typeof(player) == "Instance" then
 		remotes.UtilityState:FireClient(player, name, mine.left)
 	end
 end
@@ -129,9 +130,9 @@ local function pulse(device: Device, what: any)
 	end
 	remotes.UtilityPulse:FireAllClients(device.eye)
 	for _, heard in UtilityService.Seen do
-		task.spawn(heard, device.owner, seen)
+		task.spawn(heard, device.owner, seen, device.eye)
 	end
-	if device.owner.Parent then
+	if device.owner.Parent and typeof(device.owner) == "Instance" then
 		remotes.Reveal:FireClient(device.owner, seen, what.Reveal)
 	end
 	for _, character in seen do
@@ -402,6 +403,16 @@ end
 --   "throw", player, name, origin, direction   as if that player threw it (every check a throw goes through)
 --   "burst", player, name, at                  that grenade of theirs goes off there, now
 --   "flight", name, origin, direction          the legs a throw would fly, and where it would go off
+-- For a bot: throws as a player's client asks to, checked the same way; and its charges when its body is made.
+UtilityService.use = onUse
+UtilityService.stock = stock
+
+-- Whoever it was carries nothing any more (a bot that is gone).
+function UtilityService.forget(who: any)
+	carried[who] = nil
+	lastAsk[who] = nil
+end
+
 function UtilityService.testHook()
 	local hook = Instance.new("BindableFunction")
 	hook.Name = "DevUtility"

@@ -588,8 +588,10 @@ remote("Killed").OnClientEvent:Connect(function(killer: string, victim: string, 
 end)
 -- Where the weapon of that name is in someone else's hand, if they still hold it, and where its muzzle is,
 -- looking along the barrel (the server marks it on a weapon that has one).
-local function heldAt(holder: Player, weaponName: string): (Vector3?, CFrame?)
-	local tool = holder.Character and holder.Character:FindFirstChildOfClass("Tool")
+local function heldAt(holder: Instance?, weaponName: string): (Vector3?, CFrame?)
+	-- The server names a player, or the body of a bot.
+	local character = if holder and holder:IsA("Player") then holder.Character else holder
+	local tool = character and character:FindFirstChildOfClass("Tool")
 	local handle = tool and tool.Name == weaponName and tool:FindFirstChild("Handle")
 	if not (handle and handle:IsA("BasePart")) then
 		return nil, nil

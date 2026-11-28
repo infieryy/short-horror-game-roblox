@@ -902,8 +902,19 @@ local gaits: { [Model]: Gait } = {}
 local me: Player? = nil
 
 local function step(dt: number)
+	-- Every player's body, and every bot's (the server keeps those in one folder).
+	local bodies: { { player: Player?, character: Model? } } = {}
 	for _, player in Players:GetPlayers() do
-		local character = player.Character
+		table.insert(bodies, { player = player, character = player.Character })
+	end
+	local bots = workspace:FindFirstChild("Bots")
+	for _, model in if bots then bots:GetChildren() else {} do
+		if model:IsA("Model") then
+			table.insert(bodies, { player = nil, character = model })
+		end
+	end
+	for _, each in bodies do
+		local player, character = each.player, each.character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart")
 		if not (character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart")) then
@@ -2114,9 +2125,11 @@ return {
 -- server runs the duel and says where it has got to in attributes on ReplicatedStorage.DesertFps.Round
 -- (ServerStorage Rounds/Rounds lists them); this shows it. The player's own side is their attribute "Team".
 
+local ContextActionService = game:GetService("ContextActionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
 local Shared = ReplicatedStorage:WaitForChild("DesertFps")
 local Config = require(Shared:WaitForChild("Rounds"):WaitForChild("RoundConfig"))
@@ -2161,10 +2174,15 @@ local function show()
 	local winner, reason = read("Winner") :: string, read("Reason") :: string
 	local firstTo = string.format(Words.FirstTo, Config.WinRounds)
 
+	local key = UserInputService:GetStringForKeyCode(Config.BotKey)
+	key = if key == "" then Config.BotKey.Name else key
 	if phase == "practice" then
-		hud:setDuel(nil, nil, `{Words.Practice}   {Words.NoOpponent}`)
+		hud:setDuel(nil, nil, `{Words.Practice}   {Words.NoOpponent}   {string.format(Words.DuelBot, key)}`)
 		hud:setBanner(nil)
 		return
+	end
+	if read("Bot") and mine then
+		firstTo ..= "   " .. string.format(Words.LeaveBot, key)
 	end
 	-- From the bench the sides are A and B; a duelist reads their own rounds first.
 	local own, theirs = scores.A, scores.B
@@ -2175,7 +2193,7 @@ local function show()
 	hud:setDuel(own, theirs, if mine then `{round}   {firstTo}` else `{Words.Bench}   {round}`)
 
 	if phase == "ready" then
-		hud:setBanner(round, (readyLine and readyLine()) or firstTo, HudConfig.Ink)
+		hud:setBanner(round, (readyLine and readyLine()) or string.format(Words.FirstTo, Config.WinRounds), HudConfig.Ink)
 	elseif phase == "fight" then
 		fightSince = os.clock()
 		hud:setBanner(Words.Fight, nil, HudConfig.Ink)
@@ -2228,6 +2246,21 @@ function RoundClient.start(display: any, camera: Camera, line: (() -> string?)?)
 	state.AttributeChanged:Connect(show)
 	player:GetAttributeChangedSignal("Team"):Connect(show)
 	show()
+
+	-- In practice the key asks for a duel against a bot; in one, it leaves it.
+	ContextActionService:BindAction("DuelBot", function(_, input)
+		if input == Enum.UserInputState.Begin then
+			local remote = Shared:WaitForChild("Remotes"):FindFirstChild("Duel")
+			if remote and remote:IsA("RemoteEvent") then
+				if phase == "practice" then
+					remote:FireServer("bot", true)
+				elseif read("Bot") then
+					remote:FireServer("bot", false)
+				end
+			end
+		end
+		return Enum.ContextActionResult.Pass
+	end, false, Config.BotKey)
 
 	RunService.Heartbeat:Connect(function()
 		local seconds = left()
@@ -3160,10 +3193,15 @@ return {
 	-- back from its middle (as a share of its shorter side).
 	Bench = { Height = 90, Back = 0.9 },
 
-	-- What the screen says. %d is the round's number, or the rounds to win.
+	-- The key that asks for a duel against a bot, in practice, and leaves one.
+	BotKey = Enum.KeyCode.P,
+
+	-- What the screen says. %d is the round's number, or the rounds to win; %s is a key.
 	Words = {
 		Practice = "PRACTICE",
 		NoOpponent = "WAITING FOR AN OPPONENT",
+		DuelBot = "%s  DUEL A BOT",
+		LeaveBot = "%s  LEAVE",
 		Bench = "WAITING FOR THE NEXT DUEL",
 		Round = "ROUND %d",
 		FirstTo = "FIRST TO %d",
@@ -4585,6 +4623,7 @@ if DevConfig.TestHooks then
 	damage.Parent = DesertFps
 	Shop.testHook()
 	UtilityService.testHook()
+	require(DesertFps.Bot.Bot).testHook()
 	-- The client makes its own hook when it sees this (WeaponClient).
 	ReplicatedStorage:WaitForChild("DesertFps"):SetAttribute("TestHooks", true)
 end
@@ -5029,6 +5068,1417 @@ local HttpService = game:GetService("HttpService")
 return HttpService:JSONDecode([=[
 {"att_compensator":{"piece":"att_compensator","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"mount","position":[0.0,0.0,-0.0],"forward":[-1,0,0],"up":[0,1,0]}],"joints":[],"parts":[{"id":"body","mesh":"parts/att_compensator_body.fbx","center":[0.109,0.0,-0.0],"size":[0.218,0.133,0.133],"triangles":256}]},"att_foregrip":{"piece":"att_foregrip","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"mount","position":[0.0,0.0,-0.0],"forward":[1,0,0],"up":[0,1,0]}],"joints":[],"parts":[{"id":"body","mesh":"parts/att_foregrip_body.fbx","center":[0.0,-0.152,-0.0],"size":[0.135,0.304,0.147],"triangles":164}]},"att_laser":{"piece":"att_laser","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"mount","position":[0.0,0.0,-0.0],"forward":[1,0,0],"up":[0,1,0]},{"name":"beam","position":[0.1537,0.0112,-0.0488],"forward":[1,0,0],"up":[0,1,0]}],"joints":[],"parts":[{"id":"body","mesh":"parts/att_laser_body.fbx","center":[-0.002,0.007,-0.052],"size":[0.311,0.111,0.103],"triangles":468}]},"att_reddot":{"piece":"att_reddot","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"mount","position":[0.0,0.0,-0.0],"forward":[1,0,0],"up":[0,-1,0]},{"name":"eye","position":[0.0619,0.1181,-0.0],"forward":[1,0,0],"up":[0,1,0]}],"joints":[],"parts":[{"id":"body","mesh":"parts/att_reddot_body.fbx","center":[0.0,0.107,-0.0],"size":[0.27,0.214,0.188],"triangles":220}]},"att_scope":{"piece":"att_scope","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"mount","position":[0.0,0.0,-0.0],"forward":[1,0,0],"up":[0,-1,0]},{"name":"eye","position":[0.0,0.1162,-0.0],"forward":[1,0,0],"up":[0,1,0]}],"joints":[],"parts":[{"id":"body","mesh":"parts/att_scope_body.fbx","center":[0.004,0.103,-0.0],"size":[0.345,0.206,0.167],"triangles":432}]},"att_suppressor":{"piece":"att_suppressor","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"mount","position":[0.0,0.0,-0.0],"forward":[-1,0,0],"up":[0,1,0]}],"joints":[],"parts":[{"id":"body","mesh":"parts/att_suppressor_body.fbx","center":[0.311,0.0,-0.0],"size":[0.623,0.153,0.153],"triangles":272}]},"banner":{"piece":"banner","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/banner_body.fbx","center":[0.0,-2.72,0.15],"size":[2.5,5.6,0.3],"triangles":100}]},"bougainvillea":{"piece":"bougainvillea","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/bougainvillea_body.fbx","center":[-0.01,-1.512,0.208],"size":[6.757,4.598,2.035],"triangles":4864}]},"ground":{"piece":"ground","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/ground_body.fbx","center":[0.0,0.25,-0.0],"size":[8.0,0.5,8.0],"triangles":12}]},"knife":{"piece":"knife","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"blade_base","position":[0.1488,0.0528,-0.0],"forward":[1,0,0],"up":[0,1,0]},{"name":"blade_tip","position":[0.5136,-0.0134,-0.0],"forward":[0.6,-0.8,0],"up":[0,1,0]},{"name":"ring","position":[-0.1392,-0.1968,-0.0],"forward":[0,0,-1],"up":[0,1,0]},{"name":"charm","position":[-0.1392,-0.2681,-0.0],"forward":[0,-1,0],"up":[0,1,0]}],"joints":[{"part":"knife","type":"hinge","pivot":[-0.1392,-0.1968,-0.0],"axis":[0,0,-1],"amount":360,"unit":"degrees"}],"parts":[{"id":"blade","mesh":"parts/knife_blade.fbx","center":[0.317,0.062,-0.0],"size":[0.394,0.162,0.02],"triangles":104},{"id":"charm","mesh":"parts/knife_charm.fbx","center":[-0.132,-0.335,-0.0],"size":[0.083,0.189,0.049],"triangles":68},{"id":"handle","mesh":"parts/knife_handle.fbx","center":[-0.021,-0.011,-0.0],"size":[0.376,0.29,0.092],"triangles":916},{"id":"ring","mesh":"parts/knife_ring.fbx","center":[-0.139,-0.197,-0.0],"size":[0.144,0.144,0.031],"triangles":240}]},"lantern":{"piece":"lantern","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/lantern_body.fbx","center":[0.0,-1.795,-0.0],"size":[1.103,3.59,1.103],"triangles":224},{"id":"glass","mesh":"parts/lantern_glass.fbx","center":[0.0,-2.515,-0.0],"size":[0.84,1.15,0.84],"triangles":12}]},"lantern_wall":{"piece":"lantern_wall","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/lantern_wall_body.fbx","center":[0.0,-1.195,0.851],"size":[1.103,2.89,1.702],"triangles":260},{"id":"glass","mesh":"parts/lantern_wall_glass.fbx","center":[0.0,-1.565,1.15],"size":[0.84,1.15,0.84],"triangles":12}]},"paving_a":{"piece":"paving_a","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/paving_a_body.fbx","center":[0.0,0.25,-0.0],"size":[8.0,0.5,8.0],"triangles":12}]},"paving_b":{"piece":"paving_b","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/paving_b_body.fbx","center":[0.0,0.25,-0.0],"size":[8.0,0.5,8.0],"triangles":12}]},"paving_bricks":{"piece":"paving_bricks","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/paving_bricks_body.fbx","center":[0.0,0.25,-0.0],"size":[8.0,0.5,8.0],"triangles":12}]},"paving_c":{"piece":"paving_c","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/paving_c_body.fbx","center":[0.0,0.25,-0.0],"size":[8.0,0.5,8.0],"triangles":12}]},"paving_channel":{"piece":"paving_channel","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/paving_channel_body.fbx","center":[0.0,0.25,-0.0],"size":[8.0,0.5,8.0],"triangles":12}]},"paving_dyed":{"piece":"paving_dyed","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/paving_dyed_body.fbx","center":[0.0,0.25,-0.0],"size":[8.0,0.5,8.0],"triangles":12}]},"paving_pool":{"piece":"paving_pool","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/paving_pool_body.fbx","center":[0.0,0.25,-0.0],"size":[8.0,0.5,8.0],"triangles":12}]},"paving_tiles":{"piece":"paving_tiles","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/paving_tiles_body.fbx","center":[0.0,0.25,-0.0],"size":[8.0,0.5,8.0],"triangles":12}]},"pistol":{"piece":"pistol","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"muzzle","position":[0.9113,0.1613,-0.0],"forward":[1,0,0],"up":[0,1,0]},{"name":"optic","position":[0.5625,0.2362,-0.0],"forward":[1,0,0],"up":[0,1,0]},{"name":"underbarrel","position":[0.6375,0.015,-0.0],"forward":[1,0,0],"up":[0,-1,0]},{"name":"side","position":[0.6375,0.045,-0.0647],"forward":[1,0,0],"up":[0,1,0]},{"name":"magazine","position":[-0.0225,-0.33,-0.0],"forward":[-0.2,-1,0],"up":[0,1,0]},{"name":"aim_rear","position":[-0.0638,0.27,-0.0],"forward":[1,0,0],"up":[0,1,0]},{"name":"aim_front","position":[0.8475,0.2625,-0.0],"forward":[1,0,0],"up":[0,1,0]}],"joints":[{"part":"slide","type":"slide","pivot":[0.075,0.1837,-0.0],"axis":[-1,0,0],"amount":0.2175,"unit":"studs"},{"part":"trigger","type":"hinge","pivot":[0.3262,-0.0112,-0.0],"axis":[0,0,-1],"amount":12,"unit":"degrees"},{"part":"hammer","type":"hinge","pivot":[-0.1237,0.1125,-0.0],"axis":[0,0,-1],"amount":50,"unit":"degrees"},{"part":"magazine","type":"detach","pivot":[-0.0225,-0.33,-0.0],"axis":[-0.2,-1,0],"amount":0,"unit":"direction"}],"parts":[{"id":"barrel","mesh":"parts/pistol_barrel.fbx","center":[0.594,0.191,-0.0],"size":[0.634,0.142,0.129],"triangles":292},{"id":"body","mesh":"parts/pistol_body.fbx","center":[0.33,-0.105,-0.006],"size":[1.02,0.45,0.141],"triangles":224},{"id":"charm","mesh":"parts/pistol_charm.fbx","center":[-0.036,-0.308,-0.0],"size":[0.341,0.15,0.171],"triangles":100},{"id":"grip","mesh":"parts/pistol_grip.fbx","center":[0.0,-0.157,-0.0],"size":[0.3,0.285,0.164],"triangles":128},{"id":"hammer","mesh":"parts/pistol_hammer.fbx","center":[-0.141,0.163,-0.0],"size":[0.049,0.101,0.034],"triangles":52},{"id":"magazine","mesh":"parts/pistol_magazine.fbx","center":[-0.026,-0.197,-0.0],"size":[0.337,0.334,0.125],"triangles":40},{"id":"slide","mesh":"parts/pistol_slide.fbx","center":[0.368,0.176,-0.0],"size":[0.96,0.188,0.161],"triangles":140},{"id":"trigger","mesh":"parts/pistol_trigger.fbx","center":[0.319,-0.066,-0.0],"size":[0.053,0.109,0.026],"triangles":20}]},"rifle":{"piece":"rifle","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"muzzle","position":[2.2988,0.1687,-0.0],"forward":[1,0,0],"up":[0,1,0]},{"name":"optic","position":[0.2812,0.3037,-0.0],"forward":[1,0,0],"up":[0,1,0]},{"name":"underbarrel","position":[1.0687,0.0037,-0.0],"forward":[1,0,0],"up":[0,-1,0]},{"name":"side","position":[1.3013,0.1087,-0.0945],"forward":[1,0,0],"up":[0,1,0]},{"name":"magazine","position":[0.4763,0.0,-0.0],"forward":[0.2,-1,0],"up":[0,1,0]},{"name":"stock","position":[-0.2062,0.1012,-0.0],"forward":[-1,0,0],"up":[0,1,0]},{"name":"aim_rear","position":[0.8812,0.3412,-0.0],"forward":[1,0,0],"up":[0,1,0]},{"name":"aim_front","position":[1.9762,0.3412,-0.0],"forward":[1,0,0],"up":[0,1,0]}],"joints":[{"part":"bolt","type":"slide","pivot":[0.5363,0.24,-0.0],"axis":[-1,0,0],"amount":0.2625,"unit":"studs"},{"part":"trigger","type":"hinge","pivot":[0.2137,0.0037,-0.0],"axis":[0,0,-1],"amount":15,"unit":"degrees"},{"part":"selector","type":"hinge","pivot":[0.6937,0.1237,-0.0],"axis":[0,0,-1],"amount":20,"unit":"degrees"},{"part":"magazine","type":"detach","pivot":[0.4763,0.0,-0.0],"axis":[0.35,-1,0],"amount":0,"unit":"direction"}],"parts":[{"id":"barrel","mesh":"parts/rifle_barrel.fbx","center":[1.477,0.238,-0.0],"size":[1.432,0.282,0.09],"triangles":232},{"id":"body","mesh":"parts/rifle_body.fbx","center":[0.364,0.097,-0.0],"size":[1.14,0.502,0.16],"triangles":308},{"id":"bolt","mesh":"parts/rifle_bolt.fbx","center":[0.517,0.242,0.111],"size":[0.322,0.049,0.131],"triangles":56},{"id":"cover","mesh":"parts/rifle_cover.fbx","center":[0.278,0.258,-0.0],"size":[0.877,0.088,0.135],"triangles":152},{"id":"grip","mesh":"parts/rifle_grip.fbx","center":[-0.011,-0.193,-0.0],"size":[0.24,0.401,0.117],"triangles":80},{"id":"handguard","mesh":"parts/rifle_handguard.fbx","center":[1.065,0.069,-0.0],"size":[0.585,0.491,0.223],"triangles":348},{"id":"magazine","mesh":"parts/rifle_magazine.fbx","center":[0.583,-0.391,-0.0],"size":[0.453,0.852,0.138],"triangles":264},{"id":"muzzle","mesh":"parts/rifle_muzzle.fbx","center":[2.246,0.169,-0.0],"size":[0.105,0.104,0.104],"triangles":164},{"id":"selector","mesh":"parts/rifle_selector.fbx","center":[0.548,0.112,0.08],"size":[0.382,0.067,0.012],"triangles":16},{"id":"stock","mesh":"parts/rifle_stock.fbx","center":[-0.679,-0.049,-0.0],"size":[0.96,0.48,0.14],"triangles":132},{"id":"trigger","mesh":"parts/rifle_trigger.fbx","center":[0.21,-0.053,-0.0],"size":[0.052,0.112,0.023],"triangles":20}]},"rug":{"piece":"rug","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/rug_body.fbx","center":[0.0,0.035,-0.0],"size":[6.48,0.07,4.0],"triangles":300}]},"sand_drift":{"piece":"sand_drift","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/sand_drift_body.fbx","center":[0.005,0.25,0.95],"size":[6.61,0.5,1.9],"triangles":68}]},"sign_bread":{"piece":"sign_bread","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/sign_bread_body.fbx","center":[0.0,-1.15,1.45],"size":[0.6,2.9,2.9],"triangles":128}]},"sign_cloth":{"piece":"sign_cloth","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/sign_cloth_body.fbx","center":[0.0,-1.15,1.45],"size":[0.6,2.9,2.9],"triangles":128}]},"sign_drop":{"piece":"sign_drop","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/sign_drop_body.fbx","center":[0.0,-1.15,1.45],"size":[0.6,2.9,2.9],"triangles":128}]},"sign_dye":{"piece":"sign_dye","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/sign_dye_body.fbx","center":[0.0,0.0,0.105],"size":[5.8,4.2,0.21],"triangles":56}]},"sign_pot":{"piece":"sign_pot","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/sign_pot_body.fbx","center":[0.0,-1.15,1.45],"size":[0.6,2.9,2.9],"triangles":128}]},"sign_tea":{"piece":"sign_tea","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[],"joints":[],"parts":[{"id":"body","mesh":"parts/sign_tea_body.fbx","center":[0.0,-1.15,1.45],"size":[0.6,2.9,2.9],"triangles":128}]},"smoke":{"piece":"smoke","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"smoke","position":[0.0,0.2175,-0.0],"forward":[0,1,0],"up":[1,0,0]}],"joints":[{"part":"pin","type":"detach","pivot":[0.0112,0.2925,-0.0],"axis":[0,0,1],"amount":0,"unit":"direction"},{"part":"lever","type":"hinge","pivot":[-0.0412,0.3412,-0.0],"axis":[0,0,-1],"amount":100,"unit":"degrees"}],"parts":[{"id":"body","mesh":"parts/smoke_body.fbx","center":[0.0,0.002,-0.0],"size":[0.23,0.431,0.23],"triangles":312},{"id":"fuze","mesh":"parts/smoke_fuze.fbx","center":[0.004,0.275,-0.0],"size":[0.097,0.122,0.071],"triangles":80},{"id":"lever","mesh":"parts/smoke_lever.fbx","center":[0.048,0.146,-0.0],"size":[0.179,0.399,0.056],"triangles":52},{"id":"pin","mesh":"parts/smoke_pin.fbx","center":[0.011,0.252,-0.0],"size":[0.094,0.092,0.112],"triangles":188}]},"util_dart":{"piece":"util_dart","mode":"parts","coords":"Roblox studs, Y up, relative to the piece origin. center = part bounding-box centre. The barrel points along +X.","sockets":[{"name":"tip","position":[0.0,0.0,-0.0],"forward":[1,0,0],"up":[0,1,0]},{"name":"eye","position":[-0.405,0.0,-0.0],"forward":[1,0,0],"up":[0,1,0]}],"joints":[],"parts":[{"id":"body","mesh":"parts/util_dart_body.fbx","center":[-0.469,0.0,-0.0],"size":[0.938,0.27,0.27],"triangles":552}]}}]=]) :: any
 ]==] },
+	{ path = { "ServerStorage", "DesertFps", "Bot", "Bot" }, class = "ModuleScript", source = [=[
+--!strict
+-- The bot: a duelist the server plays, for someone who wants a duel and has nobody to fight. Server only.
+--
+-- To the rest of the game it is a player in all but being one: Rounds, the shop, the weapons and the utility
+-- are handed a Bot where they would be handed a Player, and it answers to what they use of one (Name,
+-- DisplayName, Character, Parent, LoadCharacter, SetAttribute). So it lives by the same rules: it buys from
+-- the same shop with what the rounds pay it, its shots are the weapons' own shots with their recoil and
+-- spread, checked as a player's are, and it throws the same utility.
+--
+-- What it knows:
+--   the map    the plan's grid (Bot/Nav): where it can walk, where the enemy starts, where there is shelter
+--   the enemy  only what it sees (in front of it, with nothing between), hears (running feet near by, shots
+--              anywhere, placed roughly), is shown by its own dart, or learns by being hit. From that it keeps
+--              one belief: where the enemy is, how old that is and how sure
+-- What it does with it:
+--   buys       the rifle when it can, armor, then utility; it saves for the rifle when saving gets it one
+--   hunts      walks to where it believes the enemy is, by a way that keeps out of sight of that place for
+--              as long as there is one, quietly once it is near, looking at where they would come from; throws a dart when it has lost them, a flash before it goes in, a frag at
+--              where it knows them to be behind cover; shoots through a wall at someone its dart shows
+--   fights     stands still to shoot, in bursts, pulling down against the climb; steps aside between
+--              bursts; changes to the pistol on an empty rifle; breaks off to cover when badly hurt
+--   holds      when it is ahead and time is short, it waits by shelter: time up is won on health
+--   avoids     gets clear of a frag that lands near it, looks away from a flash, shoots a dart that sees it
+-- BotConfig has every number, and how good it is at all of this.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+local Ballistics = require(Shared.Weapons.Ballistics)
+local Penetration = require(Shared.Weapons.Penetration)
+local Flight = require(Shared.Utility.Flight)
+local UtilityConfig = require(Shared.Utility.UtilityConfig)
+local ShopConfig = require(Shared.Shop.ShopConfig)
+local SoundConfig = require(Shared.Sound.SoundConfig)
+local AnimationPlayer = require(Shared.Client.AnimationPlayer)
+local DesertFps = script.Parent.Parent
+local Config = require(script.Parent.BotConfig)
+local Nav = require(script.Parent.Nav)
+local DestructionConfig = require(DesertFps.Destruction.DestructionConfig)
+local Combat = require(DesertFps.Combat.Combat)
+local Shop = require(DesertFps.Shop.Shop)
+local UtilityService = require(DesertFps.Utility.UtilityService)
+local WeaponService = require(DesertFps.Weapons.WeaponService)
+
+local Bot = {}
+Bot.__index = Bot
+
+-- What a round is to a bot: the arena's cells, who it fights, and where they start.
+export type Round = { rect: { number }, enemy: any, enemyHome: Vector3 }
+-- Where it believes the enemy is, and since when. `known`: it saw, heard or was told; otherwise it is a guess
+-- (where they start, somewhere to look). `keep`: a guess is kept until then even when it is old, so that
+-- the bot gets there to check it.
+type Belief = { at: Vector3, when: number, known: boolean, keep: number? }
+
+local Utilities = UtilityConfig.Utilities :: { [string]: any }
+local EYE = Vector3.new(0, 4.5, 0) -- from the street to about where a head is
+local LIMBS = { "Head", "UpperTorso", "LowerTorso" }
+
+local bots: { any } = {}
+local folder: Folder? = nil
+local started = false
+
+local function flat(v: Vector3): Vector3
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+local function unit(v: Vector3, otherwise: Vector3): Vector3
+	return if v.Magnitude > 1e-4 then v.Unit else otherwise
+end
+
+function Bot.is(what: any): boolean
+	return type(what) == "table" and getmetatable(what) == Bot
+end
+
+-- The body of a fighter (a player or a bot) if it is alive: the model, its humanoid, root and head.
+local function bodyOf(fighter: any): (Model?, Humanoid?, BasePart?, BasePart?)
+	local character = fighter and fighter.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local head = character and character:FindFirstChild("Head")
+	if character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart") and head and head:IsA("BasePart") then
+		return character, humanoid, root, head
+	end
+	return nil, nil, nil, nil
+end
+
+-- What the bot's eyes and its throws pass through: bodies and what is thrown. `seeing`, bodies other than
+-- its own are left in (for a shot that is to find one).
+local function castParams(self: any, seeing: boolean?): RaycastParams
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local out: { Instance } = if seeing then { self.Character } else Combat.all()
+	local thrown = workspace:FindFirstChild("Utilities")
+	if thrown then
+		table.insert(out, thrown)
+	end
+	params.FilterDescendantsInstances = out
+	return params
+end
+
+local function clear(from: Vector3, to: Vector3, params: RaycastParams): boolean
+	return workspace:Raycast(from, to - from, params) == nil
+end
+
+function Bot.new(name: string?)
+	local self = setmetatable({}, Bot)
+	self.Name = name or Config.Name
+	self.DisplayName = self.Name
+	self.Parent = Players -- it is "in the game" for as long as it exists
+	self.Character = nil :: Model?
+	self.attributes = {}
+	self.skill = (Config.Skills :: any)[Config.Skill]
+	self.random = Random.new()
+	self.round = nil :: Round?
+	self.nav = nil :: any
+	self.mind = {} :: any
+	-- What it has done since it was made, for tests: shots fired, times stuck, and each utility thrown.
+	self.did = { shots = 0, stuck = 0 } :: { [string]: number }
+	table.insert(bots, self)
+	return self
+end
+
+function Bot.SetAttribute(self: any, name: string, value: any)
+	self.attributes[name] = value
+end
+
+function Bot.GetAttribute(self: any, name: string): any
+	return self.attributes[name]
+end
+
+-- Told before each round what it is.
+function Bot.brief(self: any, round: Round)
+	self.round = round
+	self.nav = Nav.new(round.rect)
+	-- The arena is looked over once (the town is whole now), for what can be seen from where.
+	self.nav:survey(castParams(self))
+end
+
+function Bot.Destroy(self: any)
+	local at = table.find(bots, self)
+	if at then
+		table.remove(bots, at)
+	end
+	self.Parent = nil
+	WeaponService.forget(self)
+	UtilityService.forget(self)
+	if self.Character then
+		self.Character:Destroy()
+		self.Character = nil
+	end
+end
+
+-- ---------------------------------------------------------------- what it learns
+
+-- The bot has it from a sound that the enemy is about there.
+local function hear(self: any, at: Vector3)
+	local mind = self.mind
+	local _, _, root = bodyOf(self)
+	if not root or mind.visible then
+		return
+	end
+	local off = (at - root.Position).Magnitude * self.skill.Hearing
+	local wrong = Vector3.new(self.random:NextNumber(-off, off), 0, self.random:NextNumber(-off, off))
+	mind.belief = { at = at + wrong, when = os.clock(), known = true }
+end
+
+-- ---------------------------------------------------------------- buying
+
+local function priceOf(kind: string, name: string): number?
+	if kind == "attachment" then
+		return (ShopConfig.Attachments :: any)[name]
+	end
+	local list = if kind == "weapon" then ShopConfig.Weapons elseif kind == "armor" then ShopConfig.Armor else ShopConfig.Utility
+	for _, each in list :: { any } do
+		if each.Name == name then
+			return each.Price
+		end
+	end
+	return nil
+end
+
+local function buy(self: any)
+	local account = Shop.account(self)
+	if not (account and Shop.isOpen()) then
+		return
+	end
+	-- Without a rifle and short of one: what would buy it next round, even after a loss, is kept, unless
+	-- that is out of reach whatever is kept.
+	local rifle = priceOf("weapon", "rifle") or 0
+	local keep = 0
+	if not account.kit.weapons.primary and account.credits < rifle and account.credits + ShopConfig.Credits.Loss >= rifle then
+		keep = rifle - ShopConfig.Credits.Loss
+	end
+	for _, want in Config.Wants do
+		local price = priceOf(want[1], want[2])
+		local now = Shop.account(self)
+		if price and now and now.credits - price >= keep then
+			Shop.buy(self, want[1], want[2], if want[1] == "attachment" then "primary" else nil)
+		end
+	end
+	Shop.done(self)
+end
+
+-- ---------------------------------------------------------------- throwing
+
+local function sampled(eye: Vector3, target: Vector3, yaws: { number }, pitches: { number }): { Vector3 }
+	local toward = unit(flat(target - eye), Vector3.zAxis)
+	local found = {}
+	for _, yaw in yaws do
+		local turned = CFrame.Angles(0, math.rad(yaw), 0) * toward
+		for _, pitch in pitches do
+			local lift = math.rad(pitch)
+			table.insert(found, (turned * math.cos(lift) + Vector3.yAxis * math.sin(lift)).Unit)
+		end
+	end
+	return found
+end
+
+-- The throw that lands a frag nearest `target`, if one lands near enough and not on the bot itself.
+local function solveFrag(self: any, eye: Vector3, target: Vector3, params: RaycastParams): Vector3?
+	local what = Utilities.frag
+	local best: Vector3?, bestMiss = nil, Config.FragMiss
+	for _, way in sampled(eye, target, { 0, 7, -7, 14, -14 }, { 6, 14, 22, 30, 40, 50 }) do
+		local _, ends = Flight.throw(eye, way * what.Speed, what, params)
+		local miss = (ends - target).Magnitude
+		if miss < bestMiss and (ends - eye).Magnitude > what.Radius * 0.8 then
+			best, bestMiss = way, miss
+		end
+	end
+	return best
+end
+
+-- The throw that pops a flash where it can be seen from `target`, best of all where the bot cannot see it.
+local function solveFlash(self: any, eye: Vector3, target: Vector3, params: RaycastParams): (Vector3?, Vector3?)
+	local what = Utilities.flash
+	local best: Vector3?, bestAt: Vector3?, bestScore = nil, nil, math.huge
+	for _, way in sampled(eye, target, { 0, 10, -10, 22, -22, 36, -36 }, { 4, 12, 22, 34 }) do
+		local _, ends = Flight.throw(eye, way * what.Speed, what, params)
+		local far = (ends - target).Magnitude
+		if far <= 60 and clear(ends, target, params) then
+			local score = far + (if clear(eye, ends, params) then 40 else 0)
+			if score < bestScore then
+				best, bestAt, bestScore = way, ends, score
+			end
+		end
+	end
+	return best, bestAt
+end
+
+-- The throw that sticks a dart where it has a clear line to `target`, within its reach.
+local function solveDart(self: any, eye: Vector3, target: Vector3, params: RaycastParams): Vector3?
+	local what = Utilities.recon
+	local asThrown = { Gravity = what.Gravity, Bounce = 0, Fuse = what.FlightMost }
+	for _, way in sampled(eye, target, { 0, 15, -15, 30, -30, 50, -50 }, { 12, 24, 36, 48 }) do
+		local legs = Flight.throw(eye, way * what.Speed, asThrown, params)
+		local stuck = legs[2]
+		if stuck then
+			local sees = stuck.from + Vector3.new(0, 0.3, 0)
+			if (sees - target).Magnitude <= what.Radius and clear(sees, target, params) then
+				return way
+			end
+		end
+	end
+	return nil
+end
+
+-- Throws what is worth throwing now, if anything. Returns whether it threw.
+local function throwSomething(self: any, belief: Belief, eye: Vector3, params: RaycastParams): boolean
+	local mind = self.mind
+	local now = os.clock()
+	local age = now - belief.when
+	local target = belief.at + EYE
+	local far = (target - eye).Magnitude
+	local function throw(name: string, way: Vector3)
+		UtilityService.use(self, name, eye, way)
+		mind.utilityAt = now
+		self.did[name] = (self.did[name] or 0) + 1
+	end
+	if UtilityService.count(self, "frag") > 0 and belief.known and age <= Config.Fresh and far >= Config.FragNear and far <= Config.FragFar then
+		local way = solveFrag(self, eye, belief.at + Vector3.new(0, 1, 0), params)
+		if way then
+			throw("frag", way)
+			return true
+		end
+	end
+	if UtilityService.count(self, "flash") > 0 and belief.known and age <= Config.Fresh * 2 and far <= Config.FlashFar and far > 14 then
+		local way, pops = solveFlash(self, eye, target, params)
+		if way and pops then
+			throw("flash", way)
+			-- Its own flash: it looks away until the pop, then goes in.
+			mind.lookAway = { at = pops, till = now + Utilities.flash.Fuse + 0.1 }
+			mind.rushUntil = now + Utilities.flash.Fuse + 2.5
+			return true
+		end
+	end
+	if UtilityService.count(self, "recon") > 0 and (age >= Config.DartAfter or not belief.known) and far <= Config.DartReach then
+		local way = solveDart(self, eye, target, params)
+		if way then
+			throw("recon", way)
+			return true
+		end
+	end
+	-- Nothing to throw from here: look again in a moment, not on every thought.
+	mind.utilityAt = now - Config.Between + 1.5
+	return false
+end
+
+-- ---------------------------------------------------------------- where to go
+
+-- The nearest cell the bot can walk to (within `reach` studs of walking) that `good` says is good.
+local function nearestCell(self: any, from: Vector3, reach: number, good: (Vector3, number) -> boolean): Vector3?
+	local nav = self.nav
+	local start = nav:nearest(from)
+	if not start then
+		return nil
+	end
+	local best: Vector3?, bestFar = nil, math.huge
+	for cell, far in nav:field(start, reach) do
+		if far < bestFar then
+			local middle = nav:place(cell)
+			if good(middle, cell) then
+				best, bestFar = middle, far
+			end
+		end
+	end
+	return best
+end
+
+-- Where to look for an enemy it has lost: where they start, then round the arena.
+local function nextSearch(self: any, from: Vector3): Belief
+	local mind = self.mind
+	local nav = self.nav
+	mind.searched = (mind.searched or 0) + 1
+	local at = self.round.enemyHome
+	if mind.searched > 1 then
+		-- A cell far from here: the furthest of a few picked by chance.
+		local start = nav:nearest(from)
+		local field = if start then nav:field(start) else {}
+		local cells = {}
+		for cell in field do
+			table.insert(cells, cell)
+		end
+		local bestFar = -1
+		for _ = 1, math.min(6, #cells) do
+			local cell = cells[self.random:NextInteger(1, #cells)]
+			if field[cell] > bestFar then
+				at, bestFar = nav:place(cell), field[cell]
+			end
+		end
+	end
+	return { at = at, when = os.clock(), known = false, keep = os.clock() + Config.Search }
+end
+
+-- Where to look while walking to `toward`: at it if it is in the open from here, else at the furthest of
+-- the next cells of the way there that is.
+local function lookAhead(self: any, eye: Vector3, toward: Vector3, params: RaycastParams): Vector3
+	local nav = self.nav
+	local point = toward + EYE
+	if clear(eye, point, params) then
+		return point
+	end
+	local from, to = nav:nearest(eye), nav:nearest(toward)
+	local way = if from and to then nav:path(from, to) else nil
+	local best = point
+	if way then
+		for index = 1, math.min(7, #way) do
+			local spot = nav:place(way[index]) + EYE
+			if clear(eye, spot, params) then
+				best = spot
+			else
+				break
+			end
+		end
+		if best == point and way[1] then
+			best = nav:place(way[1]) + EYE
+		end
+	end
+	return best
+end
+
+-- ---------------------------------------------------------------- thinking
+
+local roundState: Instance? = nil
+
+local function think(self: any)
+	local mind = self.mind
+	local now = os.clock()
+	local character, humanoid, root, head = bodyOf(self)
+	local round = self.round :: Round?
+	local held = WeaponService.held(self)
+	roundState = roundState or Shared:FindFirstChild("Round")
+	if not (character and humanoid and root and head and round and held and roundState) then
+		return
+	end
+	local phase = roundState:GetAttribute("Phase")
+	local skill = self.skill
+	local eye = head.Position
+	mind.wantFire, mind.target, mind.walk = false, nil, false
+	mind.shy = nil
+	if phase == "fight" and not mind.fightBegan then
+		-- The fight begins: what it knows of the enemy is where they start, as of now.
+		mind.fightBegan = now
+		mind.utilityAt = now - Config.Between + 3
+		-- It does not take the same way every round: it starts for one of the places the two would meet if
+		-- both set off at once (as far from each start as from the other), picked by chance.
+		local nav = self.nav
+		local here, there = nav:nearest(root.Position), nav:nearest(round.enemyHome)
+		if here and there then
+			local mine, theirs = nav:field(here), nav:field(there)
+			local fronts = {}
+			for cell, far in mine do
+				if theirs[cell] and math.abs(far - theirs[cell]) <= Config.Front then
+					table.insert(fronts, cell)
+				end
+			end
+			if #fronts > 0 then
+				local front = fronts[self.random:NextInteger(1, #fronts)]
+				-- Kept until it gets there: by then it will have seen or heard something, or it goes on to
+				-- where they started.
+				mind.belief = { at = nav:place(front), when = now, known = false, keep = now + mine[front] / 9 + 2 }
+			end
+		end
+	end
+
+	-- The weapon in its hands, as everyone sees it held.
+	if mind.holding ~= held.name and self.animator then
+		mind.holding = held.name
+		pcall(self.animator.switch, self.animator, held.weapon.Animations, "Hold")
+	end
+
+	if phase == "ready" then
+		-- At its spawn: it buys, a moment after the shop opens, and looks the way it will go.
+		if mind.boughtFor ~= roundState:GetAttribute("Round") then
+			mind.boughtFor = roundState:GetAttribute("Round")
+			task.delay(self.random:NextNumber(1, 2.2), buy, self)
+		end
+		mind.goal, mind.face = nil, nil
+		return
+	elseif phase ~= "fight" then
+		mind.goal, mind.face = nil, nil
+		return
+	end
+
+	local theirs, theirHumanoid, theirRoot = bodyOf(round.enemy)
+	local blind = ((character:GetAttribute("BlindUntil") :: number?) or 0) > workspace:GetServerTimeNow()
+	local params = castParams(self)
+
+	-- What it sees: the enemy, if they are in front of it (or very near) with nothing between.
+	local seen: BasePart? = nil
+	if theirs and not blind then
+		for _, name in LIMBS do
+			local limb = theirs:FindFirstChild(name)
+			if limb and limb:IsA("BasePart") then
+				local to = limb.Position - eye
+				local inView = to.Magnitude <= Config.Near or mind.aim:Dot(to.Unit) >= math.cos(math.rad(Config.Sight))
+				if inView and not workspace:Raycast(eye, to, params) then
+					seen = limb
+					break
+				end
+			end
+		end
+	end
+	mind.visible = seen ~= nil
+	if seen and theirs and theirRoot then
+		if not mind.seenSince then
+			mind.seenSince = now
+			mind.goesHead = self.random:NextNumber() < skill.Head
+			mind.offAt = 0
+		end
+		mind.belief = { at = theirRoot.Position - Vector3.new(0, 3, 0), when = now, known = true }
+		mind.lastSeen = now
+		mind.searched = 0
+	else
+		mind.seenSince = nil
+		-- What it hears: feet that run, near by.
+		if theirRoot and theirHumanoid and theirHumanoid.FloorMaterial ~= Enum.Material.Air then
+			local speed = flat(theirRoot.AssemblyLinearVelocity).Magnitude
+			if speed > SoundConfig.Footsteps.From and (theirRoot.Position - root.Position).Magnitude <= Config.Steps then
+				hear(self, theirRoot.Position - Vector3.new(0, 3, 0))
+			end
+		end
+	end
+
+	-- A frag about to go off near it: nothing matters more than being somewhere else.
+	local danger = mind.danger
+	if danger and now < danger.till then
+		if now >= danger.from then
+			local reach = Utilities.frag.Radius + 3
+			danger.to = danger.to
+				or nearestCell(self, root.Position, 60, function(middle: Vector3): boolean
+					return (middle - danger.at).Magnitude > reach or not clear(danger.at + Vector3.yAxis, middle + EYE, params)
+				end)
+			mind.goal = danger.to
+			mind.face = if danger.to then danger.to + EYE else nil
+			return
+		end
+	else
+		mind.danger = nil
+	end
+
+	local weapon = held.weapon
+	local gun = weapon.Kind == "gun"
+
+	if seen and theirs then
+		-- A fight. Where it means to hit: the head or the chest, off by what its aim is off by, which is
+		-- less once it has been on the target a while.
+		local far = (seen.Position - eye).Magnitude
+		if now - mind.offAt > 0.35 then
+			mind.offAt = now
+			local settled = if now - mind.seenSince >= skill.Settle then skill.Settled else 1
+			local reach = far * math.tan(math.rad(skill.Error * settled))
+			mind.off = self.random:NextUnitVector() * self.random:NextNumber(0, reach)
+		end
+		local at = theirs:FindFirstChild(if mind.goesHead then "Head" else "UpperTorso")
+		mind.face = (if at and at:IsA("BasePart") then at.Position else seen.Position) + mind.off
+		mind.target = theirs
+		mind.wantFire = now - mind.seenSince >= skill.Reaction
+
+		if gun and held.magazine < 1 then
+			-- Nothing in it: the other gun if that is loaded, else a reload out of sight.
+			local other = nil
+			for slot, each in held.slots do
+				if slot ~= held.slot and each.gun and each.magazine > 0 then
+					other = slot
+				end
+			end
+			if other then
+				WeaponService.equip(self, other)
+			elseif not held.reloading then
+				WeaponService.reload(self)
+				if self.animator then
+					pcall(self.animator.play, self.animator, "Reload", nil, weapon.Quicken and weapon.Quicken.Reload)
+				end
+			end
+		end
+
+		local hurt = humanoid.Health < Config.Retreat or (gun and held.magazine < 1 and held.reloading)
+		if hurt and far > Config.Rush then
+			-- Badly hurt, or with nothing to shoot: out of their sight.
+			if not mind.coverAt or now - mind.coverAt > 1 then
+				mind.coverAt = now
+				local from = seen.Position
+				mind.cover = nearestCell(self, root.Position, 48, function(middle: Vector3): boolean
+					return not clear(from, middle + EYE, params)
+				end)
+			end
+			mind.goal = mind.cover
+		elseif far <= Config.Rush then
+			-- Close: it keeps moving round them.
+			if not mind.strafeTo or now >= mind.strafeUntil then
+				local side = head.CFrame.RightVector * (if self.random:NextNumber() < 0.5 then 1 else -1)
+				mind.strafeTo, mind.strafeUntil = root.Position + side * Config.Strafe * 1.5, now + 0.6
+			end
+			mind.goal = mind.strafeTo
+		elseif now < mind.pauseUntil and mind.strafeTo then
+			mind.goal = mind.strafeTo -- a step aside between bursts
+		else
+			mind.goal = nil -- still, to shoot straight
+		end
+		return
+	end
+
+	-- Nobody in sight.
+	if blind then
+		mind.goal, mind.face = nil, nil -- it stands where it is until it can see
+		return
+	end
+	if gun and not held.reloading and held.reserve > 0 and held.magazine < weapon.Magazine * Config.ReloadBelow and now - mind.lastSeen > 1.2 then
+		WeaponService.reload(self)
+		if self.animator then
+			pcall(self.animator.play, self.animator, "Reload", nil, weapon.Quicken and weapon.Quicken.Reload)
+		end
+	end
+	if held.slot ~= "primary" and held.slots.primary and held.slots.primary.magazine + held.slots.primary.reserve > 0 and now - mind.lastSeen > 2 then
+		WeaponService.equip(self, "primary")
+	end
+
+	-- A dart that has seen it: it shoots the dart out if it can see it.
+	local spotted = mind.spotted
+	if spotted and now - spotted.when < 4 and gun and held.magazine > 0 and clear(eye, spotted.eye, params) then
+		mind.face, mind.wantFire, mind.goal = spotted.eye, true, nil
+		return
+	end
+
+	local belief: Belief = mind.belief or { at = round.enemyHome, when = mind.fightBegan or now, known = false, keep = now + Config.Search }
+	-- Its own dart shows them through a wall: it shoots through the wall if the weapon goes through it.
+	if now < mind.revealedUntil and theirs and gun and held.magazine > 0 then
+		local torso = theirs:FindFirstChild("UpperTorso")
+		if torso and torso:IsA("BasePart") then
+			local path = Penetration.trace(eye, (torso.Position - eye).Unit, weapon.Range, weapon.Pierce or 0, castParams(self, true))
+			if path.body and path.body.Instance:IsDescendantOf(theirs) then
+				mind.face, mind.target, mind.wantFire, mind.goal = torso.Position, theirs, true, nil
+				return
+			end
+		end
+	end
+	if now - mind.utilityAt >= Config.Between and held.ready and throwSomething(self, belief, eye, params) then
+		return
+	end
+
+	-- It goes to where it believes they are; if it gets there and they are not, or the belief is old, it
+	-- looks somewhere else.
+	local far = flat(belief.at - root.Position).Magnitude
+	local old = now - belief.when > Config.Trust and now > (belief.keep or 0)
+	if old or (far < 10 and now - belief.when > 1) then
+		belief = nextSearch(self, root.Position)
+		mind.belief = belief
+		far = flat(belief.at - root.Position).Magnitude
+	end
+	local rushing = now < mind.rushUntil
+	-- Ahead on what it has left against what it has taken off them, with the clock running down: it waits.
+	local left = (roundState:GetAttribute("Until") :: number) - workspace:GetServerTimeNow()
+	local mine = humanoid.Health + ((character:GetAttribute("Armor") :: number?) or 0)
+	local ahead = mind.dealt > 0 and mine > 125 - mind.dealt + 15
+	if ahead and left < 50 and not rushing then
+		mind.holdAt = mind.holdAt or nearestCell(self, root.Position, 30, function(_, cell: number): boolean
+			return self.nav:sheltered(cell)
+		end)
+		mind.goal = mind.holdAt
+	else
+		mind.holdAt = nil
+		mind.goal = belief.at
+		mind.walk = not rushing and far < Config.Sneak and now - mind.lastSeen > Config.Quiet
+		-- It comes at the place from out of its sight, unless it is going in behind a flash.
+		local there = self.nav:nearest(belief.at)
+		mind.shy = if there and not rushing then self.nav:seenFrom(there) else nil
+		mind.shyOf = if mind.shy then there else nil
+	end
+	if not mind.lookAt or now - mind.lookAt > 0.4 then
+		mind.lookAt = now
+		mind.look = lookAhead(self, eye, belief.at, params)
+	end
+	mind.face = mind.look
+end
+
+-- ---------------------------------------------------------------- doing
+
+local function shoot(self: any, now: number, humanoid: Humanoid, root: BasePart, eye: Vector3)
+	local mind = self.mind
+	local held = WeaponService.held(self)
+	if not (held and held.ready and mind.face) then
+		return
+	end
+	local weapon = held.weapon
+	if weapon.Kind ~= "gun" or held.magazine < 1 or now < mind.pauseUntil then
+		return
+	end
+	local interval = if weapon.Auto then weapon.FireInterval else weapon.FireInterval * 1.7
+	if now - mind.lastShot < interval then
+		return
+	end
+	local want = unit(mind.face - eye, mind.aim)
+	local far = (mind.face - eye).Magnitude
+	if math.deg(math.acos(math.clamp(mind.aim:Dot(want), -1, 1))) > Config.OnTarget then
+		return
+	end
+	local speed = flat(root.AssemblyLinearVelocity).Magnitude
+	if far > Config.Rush and speed > weapon.RunSpeed * 0.35 then
+		return -- still moving: the shot would go anywhere
+	end
+	local recoil = weapon.Recoil
+	if recoil and now - mind.lastShot > recoil.Reset then
+		mind.spray = 0
+	end
+	if mind.burstLeft <= 0 then
+		for _, burst in Config.Bursts do
+			if far <= burst[1] then
+				mind.burstLeft = self.random:NextInteger(burst[2], burst[3])
+				break
+			end
+		end
+	end
+	local up, right = Ballistics.recoil(weapon, mind.spray, false)
+	local stray = Ballistics.spread(weapon, {
+		speed = speed / weapon.RunSpeed,
+		airborne = humanoid.FloorMaterial == Enum.Material.Air,
+		walking = mind.walk,
+		aiming = false,
+		spray = mind.spray,
+	})
+	-- It pulls down against the climb as far as it is able.
+	local kept = 1 - self.skill.Control
+	local way = Ballistics.direction(CFrame.lookAlong(eye, mind.aim), up * kept, right * kept, stray, self.random)
+	WeaponService.fire(self, eye, way, mind.target)
+	self.did.shots += 1
+	if self.animator then
+		pcall(self.animator.play, self.animator, "Fire")
+	end
+	mind.spray += 1
+	mind.lastShot = now
+	mind.burstLeft -= 1
+	if mind.burstLeft <= 0 then
+		mind.pauseUntil = now + (if recoil then recoil.Reset else 0.3) + Config.BurstPause
+		local side = CFrame.lookAlong(Vector3.zero, flat(mind.aim)).RightVector * (if self.random:NextNumber() < 0.5 then 1 else -1)
+		mind.strafeTo, mind.strafeUntil = root.Position + side * Config.Strafe, mind.pauseUntil
+	end
+	if mind.spotted and not mind.target then
+		mind.spotted.shots = (mind.spotted.shots or 0) + 1
+		if mind.spotted.shots >= 3 then
+			mind.spotted = nil
+		end
+	end
+end
+
+local function act(self: any, dt: number)
+	local mind = self.mind
+	local now = os.clock()
+	local _, humanoid, root, head = bodyOf(self)
+	if not (humanoid and root and head and self.nav) then
+		return
+	end
+	local nav = self.nav
+	local eye = head.Position
+	if not mind.aimed then
+		-- It starts looking the way Rounds stood it.
+		mind.aim, mind.aimed = root.CFrame.LookVector, true
+	end
+
+	if not root.Anchored then
+		if not mind.owned then
+			mind.owned = pcall(root.SetNetworkOwner, root, nil)
+		end
+		if mind.walking ~= mind.walk then
+			mind.walking = mind.walk
+			WeaponService.stance(self, mind.walk, false)
+		end
+		local goal: Vector3? = mind.goal
+		if goal then
+			local from, to = nav:nearest(root.Position), nav:nearest(goal)
+			local shyOf = if mind.shy then mind.shyOf else nil
+			if from and to and (to ~= mind.wayTo or shyOf ~= mind.wayShy or mind.repath) then
+				mind.way, mind.wayTo, mind.wayAt, mind.repath = nav:path(from, to, mind.shy), to, 1, false
+				mind.wayShy = shyOf
+			end
+			local way = mind.way
+			local next: Vector3 = goal
+			if way then
+				while mind.wayAt <= #way and flat(nav:place(way[mind.wayAt]) - root.Position).Magnitude < Config.Reach do
+					mind.wayAt += 1
+				end
+				if mind.wayAt <= #way then
+					next = nav:place(way[mind.wayAt])
+				end
+			end
+			humanoid:MoveTo(Vector3.new(next.X, root.Position.Y, next.Z))
+			-- Stuck on something the plan does not show: a jump, and another way from where it is now.
+			if not mind.stuckAt or flat(root.Position - mind.stuckFrom).Magnitude > Config.Stuck then
+				mind.stuckAt, mind.stuckFrom = now, root.Position
+			elseif now - mind.stuckAt > Config.StuckTime and flat(next - root.Position).Magnitude > Config.Reach then
+				humanoid.Jump = true
+				mind.stuckAt, mind.repath = now, true
+				self.did.stuck += 1
+			end
+		else
+			humanoid:MoveTo(root.Position)
+			mind.stuckAt = nil
+		end
+	end
+
+	-- Its aim turns toward where it means to look, no faster than it can; its body turns with it.
+	local wanted = if mind.face then unit(mind.face - eye, mind.aim) else mind.aim
+	local away = mind.lookAway
+	if away and now < away.till then
+		wanted = unit(eye - away.at, mind.aim)
+	end
+	local angle = math.acos(math.clamp(mind.aim:Dot(wanted), -1, 1))
+	local step = math.rad(self.skill.Turn) * dt
+	mind.aim = if angle <= step then wanted else unit(mind.aim:Lerp(wanted, step / angle), wanted)
+	-- (Turned by a constraint: a body whose frame is set by hand every frame does not walk.)
+	local level = flat(mind.aim)
+	if level.Magnitude > 0.05 and self.turn then
+		self.turn.CFrame = CFrame.lookAlong(Vector3.zero, level)
+	end
+
+	if mind.wantFire and not (away and now < away.till) then
+		shoot(self, now, humanoid, root, eye)
+	end
+end
+
+-- ---------------------------------------------------------------- its body
+
+function Bot.LoadCharacter(self: any)
+	if self.Character then
+		self.Character:Destroy()
+		self.Character = nil
+	end
+	local looks = Instance.new("HumanoidDescription")
+	for _, part in { "Head", "LeftArm", "RightArm" } do
+		(looks :: any)[part .. "Color"] = Config.Skin
+	end
+	for _, part in { "Torso", "LeftLeg", "RightLeg" } do
+		(looks :: any)[part .. "Color"] = Config.Cloth
+	end
+	local model = Players:CreateHumanoidModelFromDescription(looks, Enum.HumanoidRigType.R15)
+	if self.Parent ~= Players then
+		model:Destroy() -- sent away while its body was being made
+		return
+	end
+	local humanoid = model:FindFirstChildOfClass("Humanoid") :: Humanoid
+	local root = model:FindFirstChild("HumanoidRootPart") :: BasePart
+	model.Name = self.Name
+	humanoid.DisplayName = self.Name
+	humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+	humanoid.AutoRotate = false
+	-- Held still for the countdown and then let go, a body takes itself for knocked over and lies three
+	-- seconds getting up. It cannot be knocked over.
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+	for _, part in model:GetDescendants() do
+		if part:IsA("BasePart") then
+			part.CollisionGroup = DestructionConfig.CharacterGroup
+		end
+	end
+	if not folder then
+		local made = Instance.new("Folder")
+		made.Name = Config.Folder
+		made.Parent = workspace
+		folder = made
+	end
+	-- Out of everyone's way until Rounds stands it at its spawn.
+	root.Anchored = true
+	model:PivotTo(CFrame.new(0, -200, 0))
+	model.Parent = folder
+	self.Character = model
+
+	-- What turns it to face where it aims.
+	local pivot = Instance.new("Attachment")
+	pivot.Parent = root
+	local turn = Instance.new("AlignOrientation")
+	turn.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	turn.Attachment0 = pivot
+	turn.MaxTorque = 1e7
+	turn.MaxAngularVelocity = 40
+	turn.Responsiveness = 100
+	turn.CFrame = root.CFrame.Rotation
+	turn.Parent = root
+	self.turn = turn
+
+	local animator = humanoid:FindFirstChildOfClass("Animator") or Instance.new("Animator", humanoid)
+	local sets = {}
+	for _, each in (require(Shared.Weapons.WeaponConfig).Weapons :: { [string]: any }) do
+		table.insert(sets, each.Animations)
+	end
+	local made, player = pcall(AnimationPlayer.new, animator, sets)
+	self.animator = if made then player else nil
+
+	local now = os.clock()
+	self.mind = {
+		aim = Vector3.zAxis,
+		visible = false,
+		lastSeen = 0,
+		spray = 0,
+		lastShot = 0,
+		burstLeft = 0,
+		pauseUntil = 0,
+		strafeUntil = 0,
+		off = Vector3.zero,
+		offAt = 0,
+		utilityAt = now,
+		revealedUntil = 0,
+		rushUntil = 0,
+		dealt = 0,
+		boughtFor = self.mind and self.mind.boughtFor,
+	}
+	WeaponService.arm(self, model)
+	UtilityService.stock(self)
+
+	-- It thinks a few times a second and acts every frame, for as long as this body lives.
+	local thinkAt = 0
+	local living: RBXScriptConnection
+	living = RunService.Heartbeat:Connect(function(dt: number)
+		if self.Character ~= model or humanoid.Health <= 0 or not model.Parent then
+			living:Disconnect()
+			return
+		end
+		local at = os.clock()
+		if at >= thinkAt then
+			thinkAt = at + Config.Think
+			think(self)
+		end
+		act(self, dt)
+	end)
+end
+
+-- ---------------------------------------------------------------- what the game tells every bot
+
+local function each(visit: (bot: any, mind: any) -> ())
+	for _, bot in bots do
+		if bot.Character and bot.round then
+			visit(bot, bot.mind)
+		end
+	end
+end
+
+-- For test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevBot:Invoke("state") gives, for each
+-- bot, where it is, what it has, and what it thinks.
+function Bot.testHook()
+	local hook = Instance.new("BindableFunction")
+	hook.Name = "DevBot"
+	hook.OnInvoke = function(): any
+		local told = {}
+		for _, bot in bots do
+			local mind = bot.mind
+			local character, humanoid, root = bodyOf(bot)
+			local held = WeaponService.held(bot)
+			local account = Shop.account(bot)
+			table.insert(told, {
+				name = bot.Name,
+				alive = character ~= nil,
+				at = root and root.Position,
+				health = humanoid and humanoid.Health,
+				armor = character and character:GetAttribute("Armor"),
+				weapon = held and held.name,
+				magazine = held and held.magazine,
+				credits = account and account.credits,
+				kit = account and account.kit.weapons,
+				utility = { recon = UtilityService.count(bot, "recon"), flash = UtilityService.count(bot, "flash"), frag = UtilityService.count(bot, "frag") },
+				visible = mind.visible,
+				goal = mind.goal,
+				walk = mind.walk,
+				belief = mind.belief and mind.belief.at,
+				beliefAge = mind.belief and os.clock() - mind.belief.when,
+				dealt = mind.dealt,
+				did = bot.did,
+			})
+		end
+		return told
+	end
+	hook.Parent = DesertFps
+end
+
+-- Listens to the game for what a bot can learn from. Call once.
+function Bot.start()
+	if started then
+		return
+	end
+	started = true
+	-- A shot is heard anywhere, unless the weapon hides it: then only near by.
+	table.insert(WeaponService.Fired, function(by: any, origin: Vector3, silent: boolean)
+		each(function(bot)
+			local _, _, root = bodyOf(bot)
+			if bot.round.enemy == by and root and (not silent or (origin - root.Position).Magnitude < 60) then
+				hear(bot, origin - Vector3.new(0, 4.5, 0))
+			end
+		end)
+	end)
+	table.insert(Combat.Hurt, function(victim: Model, amount: number, hit: any)
+		each(function(bot, mind)
+			if victim == bot.Character and hit.attacker ~= bot then
+				-- Hit: it knows where from.
+				if not mind.visible then
+					mind.belief = { at = hit.from - Vector3.new(0, 4.5, 0), when = os.clock(), known = true }
+				end
+			elseif hit.attacker == bot and victim == bot.round.enemy.Character then
+				mind.dealt += amount
+			end
+		end)
+	end)
+	table.insert(UtilityService.Thrown, function(by: any, name: string, _, ends: Vector3)
+		local what = Utilities[name]
+		each(function(bot, mind)
+			local _, _, root = bodyOf(bot)
+			if not root then
+				return
+			end
+			local now = os.clock()
+			local wait = if by == bot then 0 else bot.skill.Reaction
+			if what.Kind == "frag" and (ends - root.Position).Magnitude < what.Radius + Config.Clear then
+				mind.danger = { at = ends, from = now + wait, till = now + what.Fuse + 0.2 }
+			elseif what.Kind == "flash" and by ~= bot and (ends - root.Position).Magnitude < what.Radius then
+				task.delay(wait, function()
+					mind.lookAway = { at = ends, till = now + what.Fuse + 0.15 }
+				end)
+			end
+		end)
+	end)
+	table.insert(UtilityService.Seen, function(owner: any, seen: { Model }, eye: Vector3)
+		each(function(bot, mind)
+			local theirs = bot.round.enemy.Character
+			if owner == bot and theirs and table.find(seen, theirs) then
+				bot.did.revealed = (bot.did.revealed or 0) + 1
+				local root = theirs:FindFirstChild("HumanoidRootPart")
+				if root and root:IsA("BasePart") then
+					mind.belief = { at = root.Position - Vector3.new(0, 3, 0), when = os.clock(), known = true }
+					mind.revealedUntil = os.clock() + Utilities.recon.Reveal
+				end
+			elseif owner ~= bot and bot.Character and table.find(seen, bot.Character) then
+				mind.spotted = { eye = eye, when = os.clock() }
+			end
+		end)
+	end)
+	table.insert(UtilityService.Blinded, function(victim: Model)
+		each(function(bot, mind)
+			-- The enemy cannot see: now is the time to go in.
+			if victim == bot.round.enemy.Character then
+				mind.rushUntil = os.clock() + 2.5
+			end
+		end)
+	end)
+end
+
+return Bot
+]=] },
+	{ path = { "ServerStorage", "DesertFps", "Bot", "BotConfig" }, class = "ModuleScript", source = [=[
+--!strict
+-- The bot: a duelist the server plays (Bot/Bot). It has a body like a player's, the same weapons with the
+-- same recoil and spread, the same shop and the same utility; these numbers are how well it uses them.
+-- Angles are degrees, distances studs, times seconds.
+return {
+	Name = "Bot",
+	-- How good it is: a key of Skills.
+	Skill = "hard",
+	Skills = {
+		--   Reaction  from first seeing an enemy to the first shot
+		--   Turn      how fast it turns its aim, a second
+		--   Error     how far off its aim is at first; it settles to Settled of that after Settle on target
+		--   Head      how often it goes for the head and not the chest
+		--   Control   how much of a spray's climb it pulls down against (1: all of it)
+		--   Hearing   how far off it places a sound it heard, for each stud the sound is away
+		easy = { Reaction = 0.55, Turn = 200, Error = 4, Settled = 0.6, Settle = 0.7, Head = 0.1, Control = 0.2, Hearing = 0.25 },
+		normal = { Reaction = 0.36, Turn = 340, Error = 2.2, Settled = 0.5, Settle = 0.55, Head = 0.3, Control = 0.5, Hearing = 0.15 },
+		hard = { Reaction = 0.22, Turn = 520, Error = 1.1, Settled = 0.4, Settle = 0.4, Head = 0.55, Control = 0.8, Hearing = 0.08 },
+	},
+
+	-- What it looks like: one colour for the skin, one for what it wears.
+	Skin = Color3.fromRGB(176, 122, 92),
+	Cloth = Color3.fromRGB(64, 52, 78),
+	Folder = "Bots",
+
+	-- How often it thinks; it aims and walks every frame.
+	Think = 0.1,
+	-- It sees what is within this angle of where it looks, to either side, and anything this near whichever
+	-- way it looks.
+	Sight = 80,
+	Near = 10,
+	-- It hears running feet this far off, and a shot anywhere.
+	Steps = 70,
+	-- What it has last learnt of the enemy is good for this long; after that it goes looking. A place it
+	-- goes to look at is given up after Search if it has not got there.
+	Trust = 7,
+	Search = 45,
+	-- It walks (silent) instead of running once it is this near where it thinks the enemy is, and has not
+	-- seen them for Quiet.
+	Sneak = 70,
+	Quiet = 1.5,
+	-- Where the two would meet: a cell is one if it is as far to walk from each start, give or take this.
+	Front = 20,
+	-- A way-point counts as reached within this, and the bot is stuck if it has not moved Stuck studs in
+	-- StuckTime.
+	Reach = 3,
+	Stuck = 1.5,
+	StuckTime = 0.9,
+
+	-- Shooting. A burst is this many rounds by how far the target is (nearest first: { within, from, to }),
+	-- then a pause of BurstPause on top of the weapon's own reset. It shoots only once its aim is within
+	-- OnTarget of where it means to hit. Closer than Rush it shoots on the move; further off it stands
+	-- still to shoot, and steps aside Strafe studs between bursts.
+	Bursts = { { 25, 8, 14 }, { 60, 4, 6 }, { 1000, 2, 3 } },
+	BurstPause = 0.12,
+	OnTarget = 2.5,
+	Rush = 18,
+	Strafe = 5,
+	-- With less than this share of a magazine left and nobody in sight it reloads.
+	ReloadBelow = 0.4,
+	-- Hurt to less than this, with the enemy in sight and further off than Rush, it breaks off to cover.
+	Retreat = 30,
+
+	-- Utility. Between two uses at least Between. A dart is thrown when the bot has heard nothing new for
+	-- DartAfter and thinks the enemy within DartReach. A frag is thrown at where it knows the enemy to be
+	-- (not older than Fresh) between FragNear and FragFar away, if a throw can be found that lands within
+	-- FragMiss. A flash is thrown before it goes round a corner at an enemy within FlashFar.
+	Between = 5,
+	DartAfter = 4,
+	DartReach = 100,
+	Fresh = 2.5,
+	FragNear = 26,
+	FragFar = 80,
+	FragMiss = 8,
+	FlashFar = 65,
+	-- It gets out of the way of a frag that will go off within this of it, after its reaction time.
+	Clear = 6,
+
+	-- Buying. It keeps enough to buy the rifle next round if it has none, unless saving would not get it one.
+	Wants = {
+		-- In this order, while there are the credits: { kind, name }. Attachments are for the rifle.
+		{ "weapon", "rifle" },
+		{ "armor", "heavy" },
+		{ "armor", "light" },
+		{ "utility", "flash" },
+		{ "utility", "frag" },
+		{ "utility", "recon" },
+		{ "attachment", "compensator" },
+		{ "attachment", "foregrip" },
+		{ "utility", "flash" },
+	},
+}
+]=] },
+	{ path = { "ServerStorage", "DesertFps", "Bot", "Nav" }, class = "ModuleScript", source = [=[
+--!strict
+-- What the bot knows of the town: the plan's grid of cells (plan/town.py, carried in PlanData), as ground it
+-- can walk. Server only.
+-- A cell is 8 studs square. The bot walks from the middle of one to the middle of the next: between street
+-- cells freely, between the rooms of a building freely, and between a street and a room only through a
+-- door (the plan's "d"). It does not climb stairs or ladders, and it does not leave the arena a round is
+-- fought in. Cells are numbered from 0, row then column, as in the plan.
+-- It also knows which cells can be seen from which: looked at once for each arena, at head height, with the
+-- town whole (Nav.survey). A way can then be found that keeps out of sight of a place.
+
+local DesertFps = script.Parent.Parent
+local PlanData = require(DesertFps.Plan.PlanData)
+local TownBuilder = require(DesertFps.Town.TownBuilder)
+
+local Nav = {}
+Nav.__index = Nav
+
+export type Cell = { row: number, column: number }
+
+-- The plan's characters (plan/zones.py LEGEND, plan/town.py). Stairs are left out: nothing sends the bot up.
+local WALK = ".idWL=vkuAB"
+local ROOM = "idWpqQu"
+local DOOR = "d"
+local SLOW = "vu" -- shallow water
+local SLOWED = 1.6
+
+local CELL = PlanData.cell_studs
+local GRID = PlanData.towns.town.grid
+local SIZE = #GRID
+
+local function charAt(row: number, column: number): string
+	local line = GRID[row + 1]
+	if not line or column < 0 or column >= SIZE then
+		return "2"
+	end
+	return if type(line) == "string" then string.sub(line, column + 1, column + 1) else line[column + 1]
+end
+
+local function has(set: string, ch: string): boolean
+	return string.find(set, ch, 1, true) ~= nil
+end
+
+-- What has been looked at, by arena: for each cell, the cells it can be seen from.
+local surveys: { [string]: { [number]: { [number]: boolean } } } = {}
+local surveying: { [string]: boolean } = {}
+-- From how high the looking is done, how far it reaches, and how many looks are taken between two frames.
+local EYE = Vector3.new(0, 4.5, 0)
+local FAR = 260
+local BATCH = 1200
+-- A step into a cell to keep out of is this many times as long.
+local SHY = 3.5
+
+-- The ground of one arena: `rect` is its { row0, column0, row1, column1 } in the plan, both ends in.
+function Nav.new(rect: { number })
+	local self = setmetatable({}, Nav)
+	self.rect = rect
+	self.key = table.concat(rect, ",")
+	return self
+end
+
+-- Looks from every cell of the arena at every other, once, a little each frame (a few seconds in all).
+-- `params` leaves out what is not the town: bodies, and what is thrown. Until it is done, Nav.seenFrom
+-- answers nothing.
+function Nav.survey(self: any, params: RaycastParams)
+	local key = self.key
+	if surveys[key] or surveying[key] then
+		return
+	end
+	surveying[key] = true
+	task.spawn(function()
+		local rect = self.rect
+		local cells: { number } = {}
+		local eyes: { Vector3 } = {}
+		local seen: { [number]: { [number]: boolean } } = {}
+		for row = rect[1], rect[3] do
+			for column = rect[2], rect[4] do
+				if self:walkable(row, column) then
+					local cell = self:index(row, column)
+					table.insert(cells, cell)
+					table.insert(eyes, self:middle(row, column) + EYE)
+					seen[cell] = {}
+				end
+			end
+		end
+		local looks = 0
+		for a = 1, #cells do
+			for b = a + 1, #cells do
+				local to = eyes[b] - eyes[a]
+				if to.Magnitude <= FAR and not workspace:Raycast(eyes[a], to, params) then
+					seen[cells[a]][cells[b]] = true
+					seen[cells[b]][cells[a]] = true
+				end
+				looks += 1
+				if looks % BATCH == 0 then
+					task.wait()
+				end
+			end
+		end
+		surveys[key] = seen
+		surveying[key] = nil
+	end)
+end
+
+-- The cells that can be seen from a cell (the cell itself is not among them). Nil until the arena has been
+-- looked at.
+function Nav.seenFrom(self: any, index: number): { [number]: boolean }?
+	local seen = surveys[self.key]
+	return if seen then seen[index] else nil
+end
+
+function Nav.index(_: any, row: number, column: number): number
+	return row * SIZE + column
+end
+
+function Nav.cellOf(_: any, index: number): Cell
+	return { row = index // SIZE, column = index % SIZE }
+end
+
+-- The middle of a cell, on the street.
+function Nav.middle(_: any, row: number, column: number): Vector3
+	return (TownBuilder.cellCorner(row, column) * CFrame.new(CELL / 2, 0, CELL / 2)).Position
+end
+
+function Nav.place(self: any, index: number): Vector3
+	return self:middle(index // SIZE, index % SIZE)
+end
+
+-- The cell a point in the world is over.
+function Nav.at(self: any, point: Vector3): number
+	local corner = TownBuilder.cellCorner(0, 0).Position
+	local row = math.clamp(math.floor((point.Z - corner.Z) / CELL), 0, SIZE - 1)
+	local column = math.clamp(math.floor((point.X - corner.X) / CELL), 0, SIZE - 1)
+	return self:index(row, column)
+end
+
+function Nav.walkable(self: any, row: number, column: number): boolean
+	local rect = self.rect
+	if row < rect[1] or row > rect[3] or column < rect[2] or column > rect[4] then
+		return false
+	end
+	return has(WALK, charAt(row, column))
+end
+
+-- Whether the bot can step straight from one cell to the one beside it (not slantwise).
+local function open(self: any, row: number, column: number, toRow: number, toColumn: number): boolean
+	if not self:walkable(toRow, toColumn) then
+		return false
+	end
+	local from, to = charAt(row, column), charAt(toRow, toColumn)
+	local fromRoom, toRoom = has(ROOM, from), has(ROOM, to)
+	if fromRoom == toRoom then
+		return true
+	end
+	-- A room has walls: in and out is through a door.
+	return if fromRoom then from == DOOR else to == DOOR
+end
+
+-- The cells the bot can step to from a cell, each with how many studs the step is.
+function Nav.steps(self: any, index: number): { { to: number, cost: number } }
+	local row, column = index // SIZE, index % SIZE
+	local found = {}
+	for dr = -1, 1 do
+		for dc = -1, 1 do
+			if dr == 0 and dc == 0 then
+				continue
+			end
+			local toRow, toColumn = row + dr, column + dc
+			local can
+			if dr == 0 or dc == 0 then
+				can = open(self, row, column, toRow, toColumn)
+			else
+				-- Slantwise only across open ground: both ways round the corner must be open, and no wall in it.
+				can = open(self, row, column, toRow, column)
+					and open(self, row, column, row, toColumn)
+					and open(self, toRow, column, toRow, toColumn)
+					and open(self, row, toColumn, toRow, toColumn)
+					and has(ROOM, charAt(row, column)) == has(ROOM, charAt(toRow, toColumn))
+			end
+			if can then
+				local cost = if dr ~= 0 and dc ~= 0 then CELL * 1.4142 else CELL
+				-- Wading is slow, in or out: the same both ways, so a way back is as long as the way there.
+				if has(SLOW, charAt(toRow, toColumn)) or has(SLOW, charAt(row, column)) then
+					cost *= SLOWED
+				end
+				table.insert(found, { to = self:index(toRow, toColumn), cost = cost })
+			end
+		end
+	end
+	return found
+end
+
+-- The walkable cell nearest a point: the one it is over, or the nearest round it.
+function Nav.nearest(self: any, point: Vector3): number?
+	local index = self:at(point)
+	local row, column = index // SIZE, index % SIZE
+	if self:walkable(row, column) then
+		return index
+	end
+	local best: number?, bestFar = nil, math.huge
+	for dr = -3, 3 do
+		for dc = -3, 3 do
+			if self:walkable(row + dr, column + dc) then
+				local far = (self:middle(row + dr, column + dc) - point).Magnitude
+				if far < bestFar then
+					best, bestFar = self:index(row + dr, column + dc), far
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- How many studs of walking every cell is from `from` (a cell): the cells it cannot reach are not in it.
+-- `most`: no further than that many studs. `shy`: cells to keep out of if there is another way; a step
+-- that touches one counts for more.
+function Nav.field(self: any, from: number, most: number?, shy: { [number]: boolean }?): { [number]: number }
+	local far: { [number]: number } = { [from] = 0 }
+	-- A heap of { cell, studs }, nearest first.
+	local heap: { { number } } = { { from, 0 } }
+	local function push(item: { number })
+		table.insert(heap, item)
+		local at = #heap
+		while at > 1 and heap[at // 2][2] > heap[at][2] do
+			heap[at // 2], heap[at] = heap[at], heap[at // 2]
+			at //= 2
+		end
+	end
+	local function pop(): { number }
+		local top = heap[1]
+		local last = table.remove(heap) :: { number }
+		if #heap > 0 then
+			heap[1] = last
+			local at = 1
+			while true do
+				local least = at
+				for _, child in { at * 2, at * 2 + 1 } do
+					if child <= #heap and heap[child][2] < heap[least][2] then
+						least = child
+					end
+				end
+				if least == at then
+					break
+				end
+				heap[at], heap[least] = heap[least], heap[at]
+				at = least
+			end
+		end
+		return top
+	end
+	while #heap > 0 do
+		local item = pop()
+		local cell, studs = item[1], item[2]
+		if studs > far[cell] or (most and studs > most) then
+			continue
+		end
+		for _, step in self:steps(cell) do
+			local cost = step.cost
+			if shy then
+				cost *= ((if shy[cell] then SHY else 1) + (if shy[step.to] then SHY else 1)) / 2
+			end
+			local reach = studs + cost
+			if not far[step.to] or reach < far[step.to] then
+				far[step.to] = reach
+				push({ step.to, reach })
+			end
+		end
+	end
+	return far
+end
+
+-- The way from one cell to another, as the cells to walk through after the first. Nil if there is none.
+-- `shy`: cells to keep out of if there is another way.
+function Nav.path(self: any, from: number, to: number, shy: { [number]: boolean }?): { number }?
+	local far = self:field(to, nil, shy)
+	if not far[from] then
+		return nil
+	end
+	local way = {}
+	local at = from
+	while at ~= to do
+		-- The next cell is the one from which the rest of the way is shortest.
+		local best: number?, bestFar = nil, far[at]
+		for _, step in self:steps(at) do
+			local onward = far[step.to]
+			if onward and onward < bestFar then
+				best, bestFar = step.to, onward
+			end
+		end
+		if not best then
+			return nil
+		end
+		table.insert(way, best)
+		at = best
+	end
+	return way
+end
+
+-- Whether a cell has something beside it that is not ground: a wall, a stall, a pillar. Somewhere to stand by.
+function Nav.sheltered(self: any, index: number): boolean
+	local row, column = index // SIZE, index % SIZE
+	for _, side in { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } } do
+		if not has(WALK, charAt(row + side[1], column + side[2])) then
+			return true
+		end
+	end
+	return false
+end
+
+return Nav
+]=] },
 	{ path = { "ServerStorage", "DesertFps", "Buildings", "BuildingBuilder" }, class = "ModuleScript", source = [=[
 --!strict
 -- Stands a designed building from its recipe. Server or Studio edit mode.
@@ -8134,6 +9584,8 @@ local Arena = {}
 export type Site = {
 	key: string,
 	title: string,
+	-- Its cells in the plan: { row0, column0, row1, column1 }, both ends in.
+	rect: { number },
 	-- Where each side stands, on the street, looking into the arena: one for each spawn cell of the plan.
 	spots: { A: { CFrame }, B: { CFrame } },
 	-- Where someone with no body watches from, and a part in the middle to load the town round.
@@ -8319,6 +9771,7 @@ function Arena.close(key: string): Site
 	local site: Site = {
 		key = key,
 		title = arena.name,
+		rect = rect,
 		spots = { A = spots(arena.spawn_a), B = spots(arena.spawn_b) },
 		view = CFrame.lookAt(from, middle),
 		focus = focus,
@@ -8345,11 +9798,15 @@ return Arena
 --   over    the result shows; then the next round, the sides at the other ends
 -- After the last round ("done") the result of the match shows, and the two go to the back of the line.
 -- Anyone else waits on the bench with no body, watching the arena from above.
+-- Someone with nobody to fight can ask for a bot (the Duel remote: "bot", true): the match is the same, with
+-- a bot (Bot/Bot) as side B, and goes on, match after match, until they ask to leave it or another player
+-- can be fought. A bot stands where a player would in everything below.
 --
 -- Clients read all of it from attributes on ReplicatedStorage.DesertFps.Round (Client/RoundClient):
 --   Phase "practice" | "ready" | "fight" | "over" | "done", Until (server time the phase ends, 0 if it has no
 --   end), Round, ScoreA, ScoreB, Arena (its name), Winner ("A", "B" or "" for nobody) and Reason (a key of
---   RoundConfig.Words.Reasons) of the last round or match, View (where the bench watches from).
+--   RoundConfig.Words.Reasons) of the last round or match, View (where the bench watches from), Bot
+--   (whether the match is against a bot).
 -- A player's side is their own attribute "Team" ("A" or "B"), nil on the bench and in practice.
 
 local Players = game:GetService("Players")
@@ -8360,6 +9817,7 @@ local Config = require(Shared.Rounds.RoundConfig)
 local CombatConfig = require(Shared.Combat.CombatConfig)
 local DesertFps = script.Parent.Parent
 local Arena = require(script.Parent.Arena)
+local Bot = require(DesertFps.Bot.Bot)
 local Combat = require(DesertFps.Combat.Combat)
 local Dummies = require(DesertFps.Combat.Dummies)
 local Shop = require(DesertFps.Shop.Shop)
@@ -8380,10 +9838,14 @@ type Match = {
 	swapped: boolean, -- side A stands at B's end this round
 	ends: number, -- when the fight is over if nobody has won it (os.clock)
 	called: boolean, -- called off (a test): it ends at once with no winner
+	-- For a match against a bot: whether it should still go on.
+	wanted: (() -> boolean)?,
 }
 
 -- How often the state of a round is looked at.
 local TICK = 0.1
+-- What two bots that fight each other are called (a test).
+local BOTS = "Bot"
 -- Seconds a body may take to arrive before a round goes on without it.
 local ARRIVE = 15
 -- Studs a body stands above the street while it is held there for the countdown.
@@ -8397,6 +9859,8 @@ local match: Match? = nil
 local roundsPlayed = 0 -- over every match: where the duel has got to in RoundConfig.Arenas
 local held: { [Model]: true } = {} -- bodies held still for the countdown
 local arriving: { [Player]: true } = {} -- players whose new body is on its way
+local wantsBot: { [Player]: boolean } = {} -- players who asked to fight a bot
+local botsOnly = false -- a test: bots fight each other
 
 local function set(name: string, seconds: number?)
 	phase = name
@@ -8498,7 +9962,20 @@ end
 
 -- Whether the match cannot go on as it is: a side has left, or it was called off.
 local function broken(m: Match): boolean
+	if m.wanted and not m.wanted() then
+		m.called = true
+	end
 	return m.called or #m.teams[1].players == 0 or #m.teams[2].players == 0
+end
+
+-- The first in line who has asked to fight a bot.
+local function botAsker(): Player?
+	for _, player in line do
+		if wantsBot[player] then
+			return player
+		end
+	end
+	return nil
 end
 
 -- The side that has nobody left in the game, if one has: the other wins the match.
@@ -8554,7 +10031,12 @@ local function round(m: Match): (Team?, string)
 	local coming = 0
 	for _, team in m.teams do
 		local spots = if (team.key == "A") ~= m.swapped then site.spots.A else site.spots.B
+		local theirs = if (team.key == "A") ~= m.swapped then site.spots.B else site.spots.A
 		for index, player in team.players do
+			if Bot.is(player) then
+				-- A bot is told the round: the ground, who it fights, where they start.
+				(player :: any):brief({ rect = site.rect, enemy = other(m, team).players[1], enemyHome = theirs[1].Position })
+			end
 			coming += 1
 			task.spawn(function()
 				stand(player, spots[(index - 1) % #spots + 1])
@@ -8590,8 +10072,8 @@ local function round(m: Match): (Team?, string)
 		local left = gone(m)
 		if left then
 			return other(m, left), "left"
-		elseif m.called then
-			return nil, "draw"
+		elseif broken(m) then
+			return nil, "draw" -- called off, or a match against a bot that is no longer wanted
 		end
 		local a, b = m.teams[1], m.teams[2]
 		local aliveA, healthA, armorA = strength(a)
@@ -8611,10 +10093,11 @@ local function round(m: Match): (Team?, string)
 	end
 end
 
--- A match between two sides, to its end.
-local function play(teams: { Team })
-	local m: Match = { teams = teams, round = 0, site = nil, swapped = false, ends = 0, called = false }
+-- A match between two sides, to its end. `wanted`, for a match against a bot: whether it should still go on.
+local function play(teams: { Team }, wanted: (() -> boolean)?)
+	local m: Match = { teams = teams, round = 0, site = nil, swapped = false, ends = 0, called = false, wanted = wanted }
 	match = m
+	state:SetAttribute("Bot", wanted ~= nil)
 	Structure.setRebuild(nil)
 	Dummies.stop()
 	for _, team in teams do
@@ -8688,6 +10171,7 @@ local function play(teams: { Team })
 		end
 	end
 	match = nil
+	state:SetAttribute("Bot", false)
 	Shop.finish()
 	Arena.open()
 	Structure.restore()
@@ -8705,7 +10189,7 @@ local function train()
 	for _, player in line do
 		task.spawn(stand, player)
 	end
-	while not enough() do
+	while not (enough() or botAsker() or botsOnly) do
 		task.wait(TICK)
 	end
 	Dummies.stop()
@@ -8719,6 +10203,22 @@ local function run()
 				table.insert(teams[(index - 1) % 2 + 1].players, line[index])
 			end
 			play(teams)
+		elseif botAsker() or botsOnly then
+			-- Against a bot: the one who asked is side A. (In a test, a second bot is.)
+			local asker = botAsker()
+			local a: any = asker or Bot.new(BOTS .. " A")
+			local b: any = Bot.new(if asker then nil else BOTS .. " B")
+			play({ { key = "A", players = { a }, score = 0 }, { key = "B", players = { b }, score = 0 } }, function(): boolean
+				if asker then
+					return wantsBot[asker] == true and not enough()
+				end
+				return botsOnly
+			end)
+			for _, each in { a, b } do
+				if Bot.is(each) then
+					each:Destroy()
+				end
+			end
 		else
 			train()
 		end
@@ -8749,6 +10249,7 @@ end
 
 local function onLeft(player: Player)
 	arriving[player] = nil
+	wantsBot[player] = nil
 	local at = table.find(line, player)
 	if at then
 		table.remove(line, at)
@@ -8766,6 +10267,7 @@ end
 --   "score", a, b            sets the rounds each side has won
 --   "arenas", { names }, each   fights in those arenas from the next round on, `each` rounds in one
 --   "restart"                calls the match under way off; a new one starts from nothing, in the first arena
+--   "bots", on               bots fight each other, match after match, while nobody else is to be fought
 local function testHook()
 	local hook = Instance.new("BindableFunction")
 	hook.Name = "DevRound"
@@ -8813,6 +10315,8 @@ local function testHook()
 		elseif what == "restart" and m then
 			m.called = true
 			roundsPlayed = 0
+		elseif what == "bots" then
+			botsOnly = first == true
 		end
 		return nil
 	end
@@ -8826,7 +10330,7 @@ function Rounds.start(how: Practice)
 
 	state = Instance.new("Configuration")
 	state.Name = "Round"
-	for name, value in { Phase = "practice", Until = 0, Round = 0, ScoreA = 0, ScoreB = 0, Arena = "", Winner = "", Reason = "", View = CFrame.identity } :: { [string]: any } do
+	for name, value in { Phase = "practice", Until = 0, Round = 0, ScoreA = 0, ScoreB = 0, Arena = "", Winner = "", Reason = "", View = CFrame.identity, Bot = false } :: { [string]: any } do
 		state:SetAttribute(name, value)
 	end
 	state.Parent = Shared
@@ -8839,6 +10343,17 @@ function Rounds.start(how: Practice)
 	if how.TestHooks then
 		testHook()
 	end
+
+	-- From a client: Duel ("bot", whether they want to fight one).
+	Bot.start()
+	local duel = Instance.new("RemoteEvent")
+	duel.Name = "Duel"
+	duel.OnServerEvent:Connect(function(player: Player, what: unknown, on: unknown)
+		if what == "bot" and typeof(on) == "boolean" then
+			wantsBot[player] = on
+		end
+	end)
+	duel.Parent = Shared:WaitForChild("Remotes")
 	task.spawn(run)
 end
 
@@ -8908,7 +10423,8 @@ end
 
 local function tell(player: Player, paid: number?)
 	local account = accounts[player]
-	if player.Parent ~= Players then
+	-- A bot (Bot/Bot) has an account like a player's, and no client to tell of it.
+	if typeof(player) ~= "Instance" or player.Parent ~= Players then
 		return
 	end
 	remotes.Shop:FireClient(player, if account
@@ -9006,6 +10522,27 @@ local function onBuy(player: Player, kind: unknown, name: unknown, slot: unknown
 		buy(player, kind, name, slot :: string?)
 	end
 	tell(player) -- whatever came of it: the client shows what the server has
+end
+
+-- For a bot, which buys without a client: one purchase, as the Buy remote asks for one. Returns whether it
+-- was made.
+Shop.buy = buy
+
+-- A bot is done buying.
+function Shop.done(who: any)
+	local account = accounts[who]
+	if account then
+		account.ready = open
+	end
+end
+
+-- Someone's credits and kit, to read. Nil if they have no account.
+function Shop.account(who: any): { credits: number, kit: Kit }?
+	return accounts[who]
+end
+
+function Shop.isOpen(): boolean
+	return open
 end
 
 -- Opens an account for each of a match's players: the starting credits and kit.
@@ -9115,8 +10652,13 @@ function Shop.start()
 	table.insert(Combat.Died, function(victim, hit)
 		local killer = hit.attacker
 		local account = killer and accounts[killer]
-		local dead = Players:GetPlayerFromCharacter(victim)
-		if killer and account and dead and dead ~= killer and accounts[dead] then
+		local dead = nil
+		for each in accounts do
+			if (each :: any).Character == victim then
+				dead = each
+			end
+		end
+		if killer and account and dead and dead ~= killer then
 			pay(account, Config.Credits.Kill)
 			tell(killer)
 		end
@@ -9459,8 +11001,8 @@ UtilityService.Supply = nil :: ((player: Player, name: string) -> number?)?
 -- Called when a grenade is thrown, with who threw it, its name, the legs of its flight (Utility/Flight) and
 -- where it will go off. (The bot, which has to see one coming.)
 UtilityService.Thrown = {} :: { (by: any, name: string, legs: { Flight.Leg }, ends: Vector3) -> () }
--- Called with each pulse of a dart: whose it is, and whom it saw.
-UtilityService.Seen = {} :: { (owner: any, seen: { Model }) -> () }
+-- Called with each pulse of a dart: whose it is, whom it saw, and where its eye is.
+UtilityService.Seen = {} :: { (owner: any, seen: { Model }, eye: Vector3) -> () }
 -- Called when a flash blinds someone: who, and for how many seconds.
 UtilityService.Blinded = {} :: { (victim: Model, seconds: number) -> () }
 
@@ -9490,7 +11032,8 @@ end
 
 local function tell(player: Player, name: string)
 	local mine = carried[player] and carried[player][name]
-	if mine then
+	-- A bot (Bot/Bot) carries utility like a player, and has no client to tell.
+	if mine and typeof(player) == "Instance" then
 		remotes.UtilityState:FireClient(player, name, mine.left)
 	end
 end
@@ -9559,9 +11102,9 @@ local function pulse(device: Device, what: any)
 	end
 	remotes.UtilityPulse:FireAllClients(device.eye)
 	for _, heard in UtilityService.Seen do
-		task.spawn(heard, device.owner, seen)
+		task.spawn(heard, device.owner, seen, device.eye)
 	end
-	if device.owner.Parent then
+	if device.owner.Parent and typeof(device.owner) == "Instance" then
 		remotes.Reveal:FireClient(device.owner, seen, what.Reveal)
 	end
 	for _, character in seen do
@@ -9832,6 +11375,16 @@ end
 --   "throw", player, name, origin, direction   as if that player threw it (every check a throw goes through)
 --   "burst", player, name, at                  that grenade of theirs goes off there, now
 --   "flight", name, origin, direction          the legs a throw would fly, and where it would go off
+-- For a bot: throws as a player's client asks to, checked the same way; and its charges when its body is made.
+UtilityService.use = onUse
+UtilityService.stock = stock
+
+-- Whoever it was carries nothing any more (a bot that is gone).
+function UtilityService.forget(who: any)
+	carried[who] = nil
+	lastAsk[who] = nil
+end
+
 function UtilityService.testHook()
 	local hook = Instance.new("BindableFunction")
 	hook.Name = "DevUtility"
@@ -9944,6 +11497,8 @@ WeaponService.Struck = {} :: { (part: BasePart, by: Player) -> boolean }
 export type Outfit = { weapons: { [string]: string }, attachments: { [string]: Attachments.Chosen }, armor: number }
 -- Asked when a player's body is made. Nil, or answering nil: the loadout everyone has in practice. (The shop.)
 WeaponService.Outfit = nil :: ((player: Player) -> Outfit?)?
+-- Called with every shot fired: by whom, from where, and whether the weapon hides it. (The bot, which hears.)
+WeaponService.Fired = {} :: { (by: any, origin: Vector3, silent: boolean) -> () }
 -- Asked when a player wants something put on or taken off a weapon. Nil: anything that fits may go on.
 WeaponService.MayAttach = nil :: ((player: Player, slot: string, socket: string, name: string?) -> boolean)?
 
@@ -9975,6 +11530,17 @@ local safe = false
 
 local function isFinite(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
+end
+
+-- Whoever carries a weapon is a player, or a bot (Bot/Bot), which answers to what is used of a player here
+-- but has no client to be told anything.
+local function isPlayer(who: any): boolean
+	return typeof(who) == "Instance"
+end
+
+-- What a client is given to find someone's weapon by: the player, or a bot's body.
+local function shown(who: any): Instance?
+	return if isPlayer(who) then who else who.Character
 end
 
 local function unseen(part: BasePart)
@@ -10085,7 +11651,9 @@ end
 
 -- Tells the player what they carry. Only they are told: nobody else learns how many rounds they have left.
 local function tell(player: Player, gunner: Gunner)
-	remotes.State:FireClient(player, { current = gunner.current, slots = gunner.slots })
+	if isPlayer(player) then
+		remotes.State:FireClient(player, { current = gunner.current, slots = gunner.slots })
+	end
 end
 
 -- Tells everyone near enough to hear it that `player` made a noise with the weapon in hand: "Quiet" (a shot
@@ -10100,7 +11668,7 @@ local function heard(player: Player, weaponName: string, what: string, sound: st
 	for _, other in Players:GetPlayers() do
 		local theirs = other.Character and other.Character:FindFirstChild("HumanoidRootPart")
 		if other ~= player and theirs and theirs:IsA("BasePart") and (theirs.Position - root.Position).Magnitude <= entry.Far then
-			remotes.Heard:FireClient(other, player, weaponName, what, sound, seconds)
+			remotes.Heard:FireClient(other, shown(player), weaponName, what, sound, seconds)
 		end
 	end
 end
@@ -10256,7 +11824,9 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 			{ attacker = player, weapon = slot.weapon, zone = zone, from = origin, through = force < 1 }
 		)
 		finish, ends = origin + direction * distance, distance
-		remotes.Hit:FireClient(player, zone, dealt, killed, finish)
+		if isPlayer(player) then
+			remotes.Hit:FireClient(player, zone, dealt, killed, finish)
+		end
 		-- Everyone else sees the hit burst where it landed, whatever the weapon hides.
 		for _, other in Players:GetPlayers() do
 			if other ~= player then
@@ -10293,7 +11863,7 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 	for _, other in Players:GetPlayers() do
 		if other ~= player then
 			if not weapon.Silent then
-				remotes.Shot:FireClient(other, player, slot.weapon, origin, finish)
+				remotes.Shot:FireClient(other, shown(player), slot.weapon, origin, finish)
 			end
 			if #marks > 0 then
 				remotes.Marks:FireClient(other, marks)
@@ -10303,6 +11873,11 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 	-- A shot that is hidden is still heard, near by.
 	if weapon.Silent then
 		heard(player, slot.weapon, "Quiet", weapon.Sounds.Fire)
+	end
+	if gun then
+		for _, each in WeaponService.Fired do
+			task.spawn(each, player, origin, weapon.Silent == true)
+		end
 	end
 end
 
@@ -10491,6 +12066,47 @@ function WeaponService.fit(player: Player, slotName: string, socket: string, nam
 	end
 	fit(player, gunner, slotName, socket, name)
 	return true
+end
+
+-- For a bot, which has no client to ask with: what a player's client asks for, asked the same way and
+-- checked the same way.
+WeaponService.fire = onFire
+WeaponService.reload = onReload
+WeaponService.equip = onEquip
+WeaponService.stance = onStance
+-- Arms a body that is not a player's (a bot's), as a player's is armed when it is made.
+WeaponService.arm = arm
+
+-- Whoever it was carries nothing any more (a bot that is gone).
+function WeaponService.forget(who: any)
+	gunners[who] = nil
+	fitted[who] = nil
+end
+
+-- What someone has in hand and how it stands: the slot, the weapon's name and its numbers as it is fitted,
+-- the rounds in it and in reserve, whether it can be used now, whether it is being reloaded, and for every
+-- slot what is in it. Nil if they carry nothing.
+function WeaponService.held(who: any): any
+	local gunner = gunners[who]
+	if not gunner then
+		return nil
+	end
+	local weapon, slot = weaponOf(gunner)
+	local slots = {}
+	for name, each in gunner.slots do
+		local theirs = (WeaponConfig.Weapons :: any)[each.weapon]
+		slots[name] = { weapon = each.weapon, gun = theirs.Kind == "gun", magazine = each.magazine, reserve = each.reserve }
+	end
+	return {
+		slot = gunner.current,
+		name = slot.weapon,
+		weapon = weapon,
+		magazine = slot.magazine,
+		reserve = slot.reserve,
+		ready = os.clock() >= gunner.readyAt and gunner.reloadEnds == nil,
+		reloading = gunner.reloadEnds ~= nil,
+		slots = slots,
+	}
 end
 
 -- Puts every weapon on safe, or takes them off it.
@@ -11164,8 +12780,10 @@ remote("Killed").OnClientEvent:Connect(function(killer: string, victim: string, 
 end)
 -- Where the weapon of that name is in someone else's hand, if they still hold it, and where its muzzle is,
 -- looking along the barrel (the server marks it on a weapon that has one).
-local function heldAt(holder: Player, weaponName: string): (Vector3?, CFrame?)
-	local tool = holder.Character and holder.Character:FindFirstChildOfClass("Tool")
+local function heldAt(holder: Instance?, weaponName: string): (Vector3?, CFrame?)
+	-- The server names a player, or the body of a bot.
+	local character = if holder and holder:IsA("Player") then holder.Character else holder
+	local tool = character and character:FindFirstChildOfClass("Tool")
 	local handle = tool and tool.Name == weaponName and tool:FindFirstChild("Handle")
 	if not (handle and handle:IsA("BasePart")) then
 		return nil, nil

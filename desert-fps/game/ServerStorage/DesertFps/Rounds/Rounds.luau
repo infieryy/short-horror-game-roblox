@@ -13,11 +13,15 @@
 --   over    the result shows; then the next round, the sides at the other ends
 -- After the last round ("done") the result of the match shows, and the two go to the back of the line.
 -- Anyone else waits on the bench with no body, watching the arena from above.
+-- Someone with nobody to fight can ask for a bot (the Duel remote: "bot", true): the match is the same, with
+-- a bot (Bot/Bot) as side B, and goes on, match after match, until they ask to leave it or another player
+-- can be fought. A bot stands where a player would in everything below.
 --
 -- Clients read all of it from attributes on ReplicatedStorage.DesertFps.Round (Client/RoundClient):
 --   Phase "practice" | "ready" | "fight" | "over" | "done", Until (server time the phase ends, 0 if it has no
 --   end), Round, ScoreA, ScoreB, Arena (its name), Winner ("A", "B" or "" for nobody) and Reason (a key of
---   RoundConfig.Words.Reasons) of the last round or match, View (where the bench watches from).
+--   RoundConfig.Words.Reasons) of the last round or match, View (where the bench watches from), Bot
+--   (whether the match is against a bot).
 -- A player's side is their own attribute "Team" ("A" or "B"), nil on the bench and in practice.
 
 local Players = game:GetService("Players")
@@ -28,6 +32,7 @@ local Config = require(Shared.Rounds.RoundConfig)
 local CombatConfig = require(Shared.Combat.CombatConfig)
 local DesertFps = script.Parent.Parent
 local Arena = require(script.Parent.Arena)
+local Bot = require(DesertFps.Bot.Bot)
 local Combat = require(DesertFps.Combat.Combat)
 local Dummies = require(DesertFps.Combat.Dummies)
 local Shop = require(DesertFps.Shop.Shop)
@@ -48,10 +53,14 @@ type Match = {
 	swapped: boolean, -- side A stands at B's end this round
 	ends: number, -- when the fight is over if nobody has won it (os.clock)
 	called: boolean, -- called off (a test): it ends at once with no winner
+	-- For a match against a bot: whether it should still go on.
+	wanted: (() -> boolean)?,
 }
 
 -- How often the state of a round is looked at.
 local TICK = 0.1
+-- What two bots that fight each other are called (a test).
+local BOTS = "Bot"
 -- Seconds a body may take to arrive before a round goes on without it.
 local ARRIVE = 15
 -- Studs a body stands above the street while it is held there for the countdown.
@@ -65,6 +74,8 @@ local match: Match? = nil
 local roundsPlayed = 0 -- over every match: where the duel has got to in RoundConfig.Arenas
 local held: { [Model]: true } = {} -- bodies held still for the countdown
 local arriving: { [Player]: true } = {} -- players whose new body is on its way
+local wantsBot: { [Player]: boolean } = {} -- players who asked to fight a bot
+local botsOnly = false -- a test: bots fight each other
 
 local function set(name: string, seconds: number?)
 	phase = name
@@ -166,7 +177,20 @@ end
 
 -- Whether the match cannot go on as it is: a side has left, or it was called off.
 local function broken(m: Match): boolean
+	if m.wanted and not m.wanted() then
+		m.called = true
+	end
 	return m.called or #m.teams[1].players == 0 or #m.teams[2].players == 0
+end
+
+-- The first in line who has asked to fight a bot.
+local function botAsker(): Player?
+	for _, player in line do
+		if wantsBot[player] then
+			return player
+		end
+	end
+	return nil
 end
 
 -- The side that has nobody left in the game, if one has: the other wins the match.
@@ -222,7 +246,12 @@ local function round(m: Match): (Team?, string)
 	local coming = 0
 	for _, team in m.teams do
 		local spots = if (team.key == "A") ~= m.swapped then site.spots.A else site.spots.B
+		local theirs = if (team.key == "A") ~= m.swapped then site.spots.B else site.spots.A
 		for index, player in team.players do
+			if Bot.is(player) then
+				-- A bot is told the round: the ground, who it fights, where they start.
+				(player :: any):brief({ rect = site.rect, enemy = other(m, team).players[1], enemyHome = theirs[1].Position })
+			end
 			coming += 1
 			task.spawn(function()
 				stand(player, spots[(index - 1) % #spots + 1])
@@ -258,8 +287,8 @@ local function round(m: Match): (Team?, string)
 		local left = gone(m)
 		if left then
 			return other(m, left), "left"
-		elseif m.called then
-			return nil, "draw"
+		elseif broken(m) then
+			return nil, "draw" -- called off, or a match against a bot that is no longer wanted
 		end
 		local a, b = m.teams[1], m.teams[2]
 		local aliveA, healthA, armorA = strength(a)
@@ -279,10 +308,11 @@ local function round(m: Match): (Team?, string)
 	end
 end
 
--- A match between two sides, to its end.
-local function play(teams: { Team })
-	local m: Match = { teams = teams, round = 0, site = nil, swapped = false, ends = 0, called = false }
+-- A match between two sides, to its end. `wanted`, for a match against a bot: whether it should still go on.
+local function play(teams: { Team }, wanted: (() -> boolean)?)
+	local m: Match = { teams = teams, round = 0, site = nil, swapped = false, ends = 0, called = false, wanted = wanted }
 	match = m
+	state:SetAttribute("Bot", wanted ~= nil)
 	Structure.setRebuild(nil)
 	Dummies.stop()
 	for _, team in teams do
@@ -356,6 +386,7 @@ local function play(teams: { Team })
 		end
 	end
 	match = nil
+	state:SetAttribute("Bot", false)
 	Shop.finish()
 	Arena.open()
 	Structure.restore()
@@ -373,7 +404,7 @@ local function train()
 	for _, player in line do
 		task.spawn(stand, player)
 	end
-	while not enough() do
+	while not (enough() or botAsker() or botsOnly) do
 		task.wait(TICK)
 	end
 	Dummies.stop()
@@ -387,6 +418,22 @@ local function run()
 				table.insert(teams[(index - 1) % 2 + 1].players, line[index])
 			end
 			play(teams)
+		elseif botAsker() or botsOnly then
+			-- Against a bot: the one who asked is side A. (In a test, a second bot is.)
+			local asker = botAsker()
+			local a: any = asker or Bot.new(BOTS .. " A")
+			local b: any = Bot.new(if asker then nil else BOTS .. " B")
+			play({ { key = "A", players = { a }, score = 0 }, { key = "B", players = { b }, score = 0 } }, function(): boolean
+				if asker then
+					return wantsBot[asker] == true and not enough()
+				end
+				return botsOnly
+			end)
+			for _, each in { a, b } do
+				if Bot.is(each) then
+					each:Destroy()
+				end
+			end
 		else
 			train()
 		end
@@ -417,6 +464,7 @@ end
 
 local function onLeft(player: Player)
 	arriving[player] = nil
+	wantsBot[player] = nil
 	local at = table.find(line, player)
 	if at then
 		table.remove(line, at)
@@ -434,6 +482,7 @@ end
 --   "score", a, b            sets the rounds each side has won
 --   "arenas", { names }, each   fights in those arenas from the next round on, `each` rounds in one
 --   "restart"                calls the match under way off; a new one starts from nothing, in the first arena
+--   "bots", on               bots fight each other, match after match, while nobody else is to be fought
 local function testHook()
 	local hook = Instance.new("BindableFunction")
 	hook.Name = "DevRound"
@@ -481,6 +530,8 @@ local function testHook()
 		elseif what == "restart" and m then
 			m.called = true
 			roundsPlayed = 0
+		elseif what == "bots" then
+			botsOnly = first == true
 		end
 		return nil
 	end
@@ -494,7 +545,7 @@ function Rounds.start(how: Practice)
 
 	state = Instance.new("Configuration")
 	state.Name = "Round"
-	for name, value in { Phase = "practice", Until = 0, Round = 0, ScoreA = 0, ScoreB = 0, Arena = "", Winner = "", Reason = "", View = CFrame.identity } :: { [string]: any } do
+	for name, value in { Phase = "practice", Until = 0, Round = 0, ScoreA = 0, ScoreB = 0, Arena = "", Winner = "", Reason = "", View = CFrame.identity, Bot = false } :: { [string]: any } do
 		state:SetAttribute(name, value)
 	end
 	state.Parent = Shared
@@ -507,6 +558,17 @@ function Rounds.start(how: Practice)
 	if how.TestHooks then
 		testHook()
 	end
+
+	-- From a client: Duel ("bot", whether they want to fight one).
+	Bot.start()
+	local duel = Instance.new("RemoteEvent")
+	duel.Name = "Duel"
+	duel.OnServerEvent:Connect(function(player: Player, what: unknown, on: unknown)
+		if what == "bot" and typeof(on) == "boolean" then
+			wantsBot[player] = on
+		end
+	end)
+	duel.Parent = Shared:WaitForChild("Remotes")
 	task.spawn(run)
 end
 

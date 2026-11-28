@@ -36,6 +36,8 @@ WeaponService.Struck = {} :: { (part: BasePart, by: Player) -> boolean }
 export type Outfit = { weapons: { [string]: string }, attachments: { [string]: Attachments.Chosen }, armor: number }
 -- Asked when a player's body is made. Nil, or answering nil: the loadout everyone has in practice. (The shop.)
 WeaponService.Outfit = nil :: ((player: Player) -> Outfit?)?
+-- Called with every shot fired: by whom, from where, and whether the weapon hides it. (The bot, which hears.)
+WeaponService.Fired = {} :: { (by: any, origin: Vector3, silent: boolean) -> () }
 -- Asked when a player wants something put on or taken off a weapon. Nil: anything that fits may go on.
 WeaponService.MayAttach = nil :: ((player: Player, slot: string, socket: string, name: string?) -> boolean)?
 
@@ -67,6 +69,17 @@ local safe = false
 
 local function isFinite(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
+end
+
+-- Whoever carries a weapon is a player, or a bot (Bot/Bot), which answers to what is used of a player here
+-- but has no client to be told anything.
+local function isPlayer(who: any): boolean
+	return typeof(who) == "Instance"
+end
+
+-- What a client is given to find someone's weapon by: the player, or a bot's body.
+local function shown(who: any): Instance?
+	return if isPlayer(who) then who else who.Character
 end
 
 local function unseen(part: BasePart)
@@ -177,7 +190,9 @@ end
 
 -- Tells the player what they carry. Only they are told: nobody else learns how many rounds they have left.
 local function tell(player: Player, gunner: Gunner)
-	remotes.State:FireClient(player, { current = gunner.current, slots = gunner.slots })
+	if isPlayer(player) then
+		remotes.State:FireClient(player, { current = gunner.current, slots = gunner.slots })
+	end
 end
 
 -- Tells everyone near enough to hear it that `player` made a noise with the weapon in hand: "Quiet" (a shot
@@ -192,7 +207,7 @@ local function heard(player: Player, weaponName: string, what: string, sound: st
 	for _, other in Players:GetPlayers() do
 		local theirs = other.Character and other.Character:FindFirstChild("HumanoidRootPart")
 		if other ~= player and theirs and theirs:IsA("BasePart") and (theirs.Position - root.Position).Magnitude <= entry.Far then
-			remotes.Heard:FireClient(other, player, weaponName, what, sound, seconds)
+			remotes.Heard:FireClient(other, shown(player), weaponName, what, sound, seconds)
 		end
 	end
 end
@@ -348,7 +363,9 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 			{ attacker = player, weapon = slot.weapon, zone = zone, from = origin, through = force < 1 }
 		)
 		finish, ends = origin + direction * distance, distance
-		remotes.Hit:FireClient(player, zone, dealt, killed, finish)
+		if isPlayer(player) then
+			remotes.Hit:FireClient(player, zone, dealt, killed, finish)
+		end
 		-- Everyone else sees the hit burst where it landed, whatever the weapon hides.
 		for _, other in Players:GetPlayers() do
 			if other ~= player then
@@ -385,7 +402,7 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 	for _, other in Players:GetPlayers() do
 		if other ~= player then
 			if not weapon.Silent then
-				remotes.Shot:FireClient(other, player, slot.weapon, origin, finish)
+				remotes.Shot:FireClient(other, shown(player), slot.weapon, origin, finish)
 			end
 			if #marks > 0 then
 				remotes.Marks:FireClient(other, marks)
@@ -395,6 +412,11 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 	-- A shot that is hidden is still heard, near by.
 	if weapon.Silent then
 		heard(player, slot.weapon, "Quiet", weapon.Sounds.Fire)
+	end
+	if gun then
+		for _, each in WeaponService.Fired do
+			task.spawn(each, player, origin, weapon.Silent == true)
+		end
 	end
 end
 
@@ -583,6 +605,47 @@ function WeaponService.fit(player: Player, slotName: string, socket: string, nam
 	end
 	fit(player, gunner, slotName, socket, name)
 	return true
+end
+
+-- For a bot, which has no client to ask with: what a player's client asks for, asked the same way and
+-- checked the same way.
+WeaponService.fire = onFire
+WeaponService.reload = onReload
+WeaponService.equip = onEquip
+WeaponService.stance = onStance
+-- Arms a body that is not a player's (a bot's), as a player's is armed when it is made.
+WeaponService.arm = arm
+
+-- Whoever it was carries nothing any more (a bot that is gone).
+function WeaponService.forget(who: any)
+	gunners[who] = nil
+	fitted[who] = nil
+end
+
+-- What someone has in hand and how it stands: the slot, the weapon's name and its numbers as it is fitted,
+-- the rounds in it and in reserve, whether it can be used now, whether it is being reloaded, and for every
+-- slot what is in it. Nil if they carry nothing.
+function WeaponService.held(who: any): any
+	local gunner = gunners[who]
+	if not gunner then
+		return nil
+	end
+	local weapon, slot = weaponOf(gunner)
+	local slots = {}
+	for name, each in gunner.slots do
+		local theirs = (WeaponConfig.Weapons :: any)[each.weapon]
+		slots[name] = { weapon = each.weapon, gun = theirs.Kind == "gun", magazine = each.magazine, reserve = each.reserve }
+	end
+	return {
+		slot = gunner.current,
+		name = slot.weapon,
+		weapon = weapon,
+		magazine = slot.magazine,
+		reserve = slot.reserve,
+		ready = os.clock() >= gunner.readyAt and gunner.reloadEnds == nil,
+		reloading = gunner.reloadEnds ~= nil,
+		slots = slots,
+	}
 end
 
 -- Puts every weapon on safe, or takes them off it.

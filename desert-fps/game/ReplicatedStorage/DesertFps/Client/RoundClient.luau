@@ -3,9 +3,11 @@
 -- server runs the duel and says where it has got to in attributes on ReplicatedStorage.DesertFps.Round
 -- (ServerStorage Rounds/Rounds lists them); this shows it. The player's own side is their attribute "Team".
 
+local ContextActionService = game:GetService("ContextActionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
 local Shared = ReplicatedStorage:WaitForChild("DesertFps")
 local Config = require(Shared:WaitForChild("Rounds"):WaitForChild("RoundConfig"))
@@ -50,10 +52,15 @@ local function show()
 	local winner, reason = read("Winner") :: string, read("Reason") :: string
 	local firstTo = string.format(Words.FirstTo, Config.WinRounds)
 
+	local key = UserInputService:GetStringForKeyCode(Config.BotKey)
+	key = if key == "" then Config.BotKey.Name else key
 	if phase == "practice" then
-		hud:setDuel(nil, nil, `{Words.Practice}   {Words.NoOpponent}`)
+		hud:setDuel(nil, nil, `{Words.Practice}   {Words.NoOpponent}   {string.format(Words.DuelBot, key)}`)
 		hud:setBanner(nil)
 		return
+	end
+	if read("Bot") and mine then
+		firstTo ..= "   " .. string.format(Words.LeaveBot, key)
 	end
 	-- From the bench the sides are A and B; a duelist reads their own rounds first.
 	local own, theirs = scores.A, scores.B
@@ -64,7 +71,7 @@ local function show()
 	hud:setDuel(own, theirs, if mine then `{round}   {firstTo}` else `{Words.Bench}   {round}`)
 
 	if phase == "ready" then
-		hud:setBanner(round, (readyLine and readyLine()) or firstTo, HudConfig.Ink)
+		hud:setBanner(round, (readyLine and readyLine()) or string.format(Words.FirstTo, Config.WinRounds), HudConfig.Ink)
 	elseif phase == "fight" then
 		fightSince = os.clock()
 		hud:setBanner(Words.Fight, nil, HudConfig.Ink)
@@ -117,6 +124,21 @@ function RoundClient.start(display: any, camera: Camera, line: (() -> string?)?)
 	state.AttributeChanged:Connect(show)
 	player:GetAttributeChangedSignal("Team"):Connect(show)
 	show()
+
+	-- In practice the key asks for a duel against a bot; in one, it leaves it.
+	ContextActionService:BindAction("DuelBot", function(_, input)
+		if input == Enum.UserInputState.Begin then
+			local remote = Shared:WaitForChild("Remotes"):FindFirstChild("Duel")
+			if remote and remote:IsA("RemoteEvent") then
+				if phase == "practice" then
+					remote:FireServer("bot", true)
+				elseif read("Bot") then
+					remote:FireServer("bot", false)
+				end
+			end
+		end
+		return Enum.ContextActionResult.Pass
+	end, false, Config.BotKey)
 
 	RunService.Heartbeat:Connect(function()
 		local seconds = left()
