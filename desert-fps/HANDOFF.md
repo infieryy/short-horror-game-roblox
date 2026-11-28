@@ -1148,6 +1148,23 @@ The owner, with the grenades: "After that, code an enemy AI that 1v1s u if you d
 - Its hold animation plays; its reload and fire animations were not looked at. Its body is two flat colours.
 - With the round's economy the side that wins the first rounds keeps winning: in two matches between equal bots the scores ran 6 : 0 and 1 : 4.
 
+### Going public (2026-11-29): asked for, not done
+
+The owner: "Can you make the game public on roblox for 16+?"
+
+**Where it stands** (read through Studio's Open Cloud connection): the experience is `PRIVATE`, its rating reads `AGE_RATING_13_PLUS`, it has no description, the server size is 50, and phone, tablet and VR are on though the game has only keyboard and mouse controls. The place is saved (version 116), not published.
+
+**What Roblox needs** (create.roblox.com/docs/production/promotion/content-ratings, read 2026-11-29):
+- There is no "16+" switch. A game's audience follows from its content maturity rating, which comes out of the Content Ratings Questionnaire (Creator Dashboard, Publish settings, Content ratings): Minimal and Mild are for every account type, Moderate for standard accounts (16+) and for 9 to 15 only if the game also passes Roblox's Kids and Select selection, "Content May Vary" for age-checked 16+ only, Restricted for 18+.
+- The questionnaire is the owner's declaration of what is in the game (about 15 minutes to an hour; a few days to be rated if the account is not verified 18+). Wrong answers are moderated. It was not filled in.
+- A game with no rating cannot be played by anyone, so the rating comes before going public.
+
+**Done toward it:** `DevConfig.TestHooks` is on only in Studio, so a live game has no test hooks.
+
+**Not done, and why.** The dashboard needs the owner's sign-in (the built-in browser is not signed in to Roblox, and a password is not something to type for them). Publishing is a button in Studio (File, Publish to Roblox); saving does not publish. The owner was asked how to go on, and whether to set the server size to 2, the devices to computer only and a description first.
+
+**Not known.** The game has never run outside Studio.
+
 ### Job 0: set up
 1. Check out branch `claude/stoic-faraday-5tm9kr` and pull.
 2. Read `desert-fps/README.md`, `plan/PLAN.md` and `assets/README.md`.
