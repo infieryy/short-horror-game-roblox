@@ -169,7 +169,7 @@ Renders for reference: `assets/out/preview.png`, `compare.png` (next to the conc
 **Not built yet**
 - Kit pieces still missing: a tower roof, round-topped parapets, curved and walled stairs, the other ladder styles.
 - Map edge: the sky and the town wall are done; background cards, a sandstorm and the ground outside the wall are not.
-- More weapons, the frag and flash grenades, 2v2, streaks and events.
+- More weapons, 2v2, streaks and events. (The frag, the flash and a bot to duel are in: see their sections.)
 
 ## 6. What to do next
 
@@ -1083,7 +1083,70 @@ Offered next after the rounds ("the buy phase and shop: credits per round, buyin
 - The menu was looked at on a screen 385 pixels high, where it fills the height. Not looked at on a phone or at full size.
 - No sound for a purchase or for one refused.
 - The weapon of a dead player cannot be picked up.
-- More weapons, the frag and flash grenades, 2v2, streaks and events.
+- More weapons, 2v2, streaks and events. (The frag, the flash and a bot to duel are in: see their sections.)
+
+### The frag and the flash (2026-11-29)
+
+Offered after the shop ("With one rifle and one dart the shop has few real choices, and grenades would add the most to it"), the owner: "Yes, build them".
+
+| | Frag (G) | Flash (E) |
+|---|---|---|
+| Thrown | 64 studs a second, bounces (keeps 40% of its speed), goes off 1.9 s after the throw | 72 studs a second, bounces (45%), pops after 1.1 s |
+| Does | Hurts whoever it has a clear line to within 22 studs, its thrower too: 130 beside it, 15 at the edge, nothing behind cover. Every piece of the town within 9 studs comes apart | Blinds whoever has a clear line to it within 110 studs, its thrower too: 2.6 s looking at it from close by, 45% of that at the edge, a fifth with their back to it |
+| Carried | 1 | 2 |
+| Shop | 300 | 200 |
+
+- **How it is made.** `Utility/Flight.luau` (shared) works a throw out once, as legs between bounces; the server tells everyone the legs and each client draws the grenade along them. `UtilityService` does the rest: `blast` (through `Combat.damage`, `Breakable.blast` and `Structure.knock`) and `blind` (a body carries `BlindUntil`, and its player is told how long). A grenade in the air when a round ends never goes off. `UtilityConfig` has every number; a utility's `Kind` is "dart", "frag" or "flash".
+- **Blinded**, the screen is one pale colour and sight comes back over the last 45% of the time (`Hud.blind`).
+- **A kill by a frag** reads "FRAG" in the list of kills.
+- **Stand-ins, all three for want of an asset.** Both grenades are the smoke grenade's model, tinted (dark red, pale). The blast is the muzzle flash's sheet a house wide with the landing puff behind it, the pop the landing star (`EffectConfig.Blast`, `Pop`). The sounds are a rifle shot played low and a pistol shot played high. New models, sheets and recordings need the owner's yes to upload.
+- **A bug in every effect, found by the first blast and fixed**: a particle emitter told to emit on the frame it is made shows nothing. So the first muzzle flash, the first spark and the first burst on each rig had never been drawn. `Effects.play` now emits on the next frame when the emitter is new.
+- **Tested.** `build/tests/test_grenades.luau` on the server, alone: 13 of 13 (a throw bounces off a wall and the ground; who a frag hurts, by how much, and who it does not; what it takes apart; who a flash blinds and for how long). Thrown by the player's own key path: charges went 1 to 0 and 2 to 1. A flash popped 12 studs in front of the player: the screen was white, then cleared. A frag 28 studs ahead: looked at, `recordings/rounds-seq/blast.png`.
+- **Not done.** No one has thrown one in a duel against a person. A frag does not bounce off bodies. There is no cooking a grenade and no underhand throw. A blinded player still hears.
+
+### The bot (2026-11-29)
+
+The owner, with the grenades: "After that, code an enemy AI that 1v1s u if you decide to play a bot. Make it actually good and aware of the map, how to use utility and play".
+
+**The outcome.** Alone in a server it is practice as before, and the line at the top now ends "P  DUEL A BOT". P starts a first-to-7 match against a bot, the same match two players get: buy phase, countdown, fight, pay. P again leaves it. It goes on, match after match, until the player leaves it or a second player joins (a match between people comes first).
+
+**It plays by the players' rules.** It is handed to Rounds, the shop, the weapons and the utility where a Player would be, and answers to what they use of one. It buys from the same shop with what rounds pay it. Its shots are the weapons' own, with their recoil and spread, checked by the same code as a player's. It throws the same utility. It has no wallhack: it knows of the enemy what it sees (within 80 degrees of where it looks, nothing between), what it hears (running feet within 70 studs, a shot anywhere, placed roughly), what its own dart shows it, and where a hit came from.
+
+| It | How |
+|---|---|
+| Knows the map | The plan's grid (`Bot/Nav.luau`): where it can walk, doors, where the enemy starts. At the start of a round it looks from every cell of the arena at every other (about 70,000 looks, spread over a few seconds) and so knows which cells see which |
+| Does not walk the same way twice | Each round it starts for one of the places the two would meet (as far to walk from each start), picked by chance |
+| Approaches out of sight | Its way to where it believes the enemy is keeps out of the cells that place can see, while there is such a way; it walks (silent) once it is within 70 studs |
+| Looks for someone it has lost | The place it believes, then where they start, then round the arena; each place stays on its list until it has been there |
+| Fights | Stands still to shoot; bursts by range (2 to 3 far, 8 to 14 close); pulls down against 80% of the climb; steps aside between bursts; goes for the head 55% of the time; pistol on an empty rifle; out of sight when badly hurt |
+| Uses utility | A dart when it has lost them, thrown where the dart will have a line to the place; shoots through a wall at someone its dart shows (the rifle goes through one); a frag at where it knows them to be behind cover, the throw found by trying 30; a flash before it goes in, popped where they can see it and it cannot, then it goes in |
+| Avoids | Gets clear of a frag that will land near it; turns away from a flash; shoots a dart that has seen it |
+| Holds | Ahead on health with under 50 s left, it waits by shelter: time up is won on health |
+| Buys | The rifle when it can, heavy armor, light armor, then flash, frag, dart, then a compensator and a foregrip. Without a rifle it saves what buys one next round, unless saving cannot |
+
+- **How good it is** is `BotConfig.Skill` ("hard"): reaction 0.22 s, aim off by 1.1 degrees at first and 0.44 once on target, turns 520 degrees a second. "normal" and "easy" are there too. Nothing on screen picks between them yet.
+- **How it is made.** `ServerStorage Bot/Bot.luau` (the brain: `think` ten times a second, `act` every frame), `Bot/Nav.luau`, `Bot/BotConfig.luau`. `Rounds` draws a bot as side B when someone asks (the `Duel` remote) and nobody else can be fought. New for it elsewhere: `WeaponService.fire/reload/equip/stance/arm/held/forget` and `Fired`; `UtilityService.use/stock/forget` and `Thrown`, `Seen`, `Blinded`; `Shop.buy/done/account`. A client is given a bot's body where it would be given a player (`Shot`, `Heard`), and hears a bot's feet.
+- **Two things that broke it, for the next session.** A body whose frame is set by hand every frame does not walk: the bot is turned by an `AlignOrientation`. A body held still by its root and let go lies "knocked over" for three seconds: the bot's `FallingDown` state is off.
+
+**Tested** in Studio, place version 115.
+- `build/tests/test_bot.luau`, on the server, alone: 19 of 19 (drawn into a match, they buy, leave their spawns, shoot, the round is decided and paid, and they are gone when called off). It has two bots fight each other (`DevRound:Invoke("bots", true)`), which is also how to watch them: `DevBot:Invoke("state")` tells where each is and what it thinks.
+- Two bots, five rounds watched: rounds of 10 to 16 s, first sight after 7 to 10 s, frags and flashes thrown by both, no errors.
+- A person's side, by script: P's line on screen, a match as side A, the bot's shots heard and seen, "ROUND LOST" when it won. Against a player who never leaves their spawn it checked its meeting point, came on to the spawn and killed with two pistol shots to the head (`recordings/fps-maxxing-bot-duel-20261129.mp4`). Leaving with P: practice again.
+- With the grenades and the bot in, everything before them again: `test_rounds` 42 of 42, `test_shop` 51 of 51 and `test_duel_screen` on both screens with two players; alone, `test_attachments` 38, `test_utility` 15, `test_effects` 6, `test_sound` 17, `test_marks` 11, `test_weapons` 6, `test_wallbang` 15, `test_grenades` 13. No errors in any log.
+- Backup: `backups/fps_grenades_bot_scripts_kit_animations.rbxm`.
+
+**Decisions made without the owner. Say if any should change.**
+- P is the key. The bot is "hard". A bot duel is a whole first-to-7 match with the shop.
+- The bot never climbs: no stairs, no ladders, no roofs. It does not use the knife.
+- A bot duel ends when a second player joins.
+
+**Not done, not verified.**
+- **Nobody has played against it.** Whether it is fun, fair or too deadly at "hard" is not known. Both of its opponents so far were scripts.
+- It has only fought in the Market Square. The other arenas would work the same way (it reads the plan) and were not tried.
+- It does not know the town can be broken: a wall that is down is still a wall to it (it will not walk or look through the gap, though it sees and shoots through it if the enemy is there).
+- It does not hold an angle and wait for a peek, jiggle a corner, or fake.
+- Its hold animation plays; its reload and fire animations were not looked at. Its body is two flat colours.
+- With the round's economy the side that wins the first rounds keeps winning: in two matches between equal bots the scores ran 6 : 0 and 1 : 4.
 
 ### Job 0: set up
 1. Check out branch `claude/stoic-faraday-5tm9kr` and pull.

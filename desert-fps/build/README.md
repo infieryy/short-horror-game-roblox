@@ -49,6 +49,10 @@ The place can be rebuilt from an empty baseplate by running these in order, in S
 
 `tests/test_duel_screen.luau` runs on a client of a two-player playtest, on both at once, and reads what the player's own screen says through one round: 11 checks. Something else has to end the round (`DevRound`'s "hurt" on the server). It is the only test that sees the loser's screen.
 
+`tests/test_grenades.luau` runs on the server during a playtest, alone in practice, with `DevConfig.TestHooks` and `DevConfig.Dummies` on. It makes grenades go off in the air above the town and returns 13 checks that should all start "ok": a throw's bounces, who a frag hurts and what it takes apart, who a flash blinds.
+
+`tests/test_bot.luau` runs on the server during a playtest, alone in practice, with `DevConfig.TestHooks` on. It has two bots fight a round and returns 19 checks that should all start "ok": they are drawn into a match, buy, leave their spawns, shoot, the round is decided and paid, and they are gone when called off. Up to three minutes: start it in a `task.spawn`.
+
 `pack_tests.py` packs every `tests/test_*.luau` into `out/Tests.rbxmx` as modules, so a test can be run without pasting it: import the file into ReplicatedStorage of the running server of a playtest and `require` the test on the side it runs on.
 
 `tests/measure_views.luau` runs on the client during a playtest. It stands the player at seven viewpoints and returns draw calls, triangles on screen, drawing time and frames a second for each. Set the graphics level by hand first.
