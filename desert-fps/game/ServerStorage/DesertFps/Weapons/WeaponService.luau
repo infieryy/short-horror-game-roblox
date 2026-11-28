@@ -633,10 +633,12 @@ function WeaponService.start()
 	table.insert(Combat.Died, function(victim, hit)
 		local dead = Players:GetPlayerFromCharacter(victim)
 		local humanoid = victim:FindFirstChildOfClass("Humanoid")
+		-- What killed is a weapon's name, or the title of something else that kills (a frag).
+		local weapon = (WeaponConfig.Weapons :: any)[hit.weapon]
 		remotes.Killed:FireAllClients(
 			if hit.attacker then hit.attacker.DisplayName else "",
 			if dead then dead.DisplayName elseif humanoid then humanoid.DisplayName else victim.Name,
-			(WeaponConfig.Weapons :: any)[hit.weapon].Title,
+			if weapon then weapon.Title else hit.weapon,
 			hit.zone == "head",
 			hit.through == true
 		)

@@ -149,6 +149,12 @@ return {
 		},
 		["Land"] = { Takes = { { Id = 9118252696, From = 0.02 } }, Volume = 0.9, Pitch = { 0.76, 0.84 }, Near = 8, Far = 70 },
 
+		-- Grenades (Utility/UtilityConfig). None has a recording of its own yet: a frag going off is a rifle
+		-- shot played low and loud, a flash a pistol shot played high.
+		["Grenade Throw"] = { Takes = { { Id = 9119750447, Gain = 0.5, From = 0.05 } }, Volume = 0.9, Pitch = { 0.9, 1 }, Near = 5, Far = 40 },
+		["Frag Blast"] = { Takes = { { Id = 9114727608 }, { Id = 9114727563 } }, Volume = 5, Pitch = { 0.42, 0.48 }, Near = 60, Far = 600 },
+		["Flash Pop"] = { Takes = { { Id = 9114729355, From = 0.03 } }, Volume = 3, Pitch = { 1.7, 1.8 }, Near = 40, Far = 400 },
+
 		-- The recon dart (Utility/UtilityConfig). Its pulse carries further than it sees.
 		["Dart Throw"] = { Takes = { { Id = 9119750447, Gain = 0.5, From = 0.05 } }, Volume = 0.8, Pitch = { 1.3, 1.4 }, Near = 5, Far = 40 },
 		["Dart Stick"] = { Takes = { { Id = 9113160683, From = 0.58 } }, Volume = 5, Pitch = { 0.97, 1.03 }, Near = 6, Far = 60 },

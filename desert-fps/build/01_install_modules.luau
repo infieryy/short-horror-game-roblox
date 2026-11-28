@@ -547,6 +547,23 @@ return {
 		-- A burst rides the part of a body nearest where it landed, if one is within this many studs.
 		Reach = 1.5,
 	},
+
+	-- Grenades (Utility/UtilityConfig). No sheet has been drawn for them yet: a frag going off is the muzzle
+	-- flash's blades a house wide with the landing puff behind them, a flash popping is the landing star, big
+	-- and bright. Each is a list of sheets played at once (as above, each with its Size) and a Light.
+	Blast = {
+		Sheets = {
+			{ Image = 113323198339887, Time = 0.24, Glow = 0.25, Near = 3, Size = 30 },
+			{ Image = 107694068321201, Time = 0.7, Glow = 0, Near = 1, Size = 34, Clear = 0.25 },
+		},
+		Light = { Range = 45, Brightness = 3.5, Color = Color3.fromRGB(255, 150, 70), Time = 0.16 },
+	},
+	Pop = {
+		Sheets = {
+			{ Image = 107694068321201, Time = 0.2, Glow = 1, Near = 3, Size = 18 },
+		},
+		Light = { Range = 60, Brightness = 12, Color = Color3.fromRGB(255, 250, 235), Time = 0.14 },
+	},
 }
 ]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Client", "Effects" }, class = "ModuleScript", source = [=[
@@ -664,6 +681,7 @@ end
 local function play(kind: string, how: any, frame: CFrame, size: number, follow: (() -> CFrame?)?): Rig
 	local rig = freeRig()
 	local emitter = rig.emitters[kind]
+	local new = emitter == nil
 	if not emitter then
 		emitter = Instance.new("ParticleEmitter")
 		emitter.Texture = content(how.Image)
@@ -687,7 +705,13 @@ local function play(kind: string, how: any, frame: CFrame, size: number, follow:
 	rig.follow = follow
 	rig.busy = os.clock() + how.Time
 	emitter.Size = NumberSequence.new(size)
-	emitter:Emit(1)
+	if new then
+		-- An emitter shows nothing it is told to emit on the frame it is made (a grenade's first blast was
+		-- only its light): it emits on the next.
+		task.delay(0, emitter.Emit, emitter, 1)
+	else
+		emitter:Emit(1)
+	end
 	count(kind)
 	return rig
 end
@@ -776,6 +800,27 @@ end
 -- A shot landed at `at`, on anything: a small spark, at once, that stays where it is.
 function Effects.landed(at: Vector3)
 	play("spark", Config.Spark, CFrame.new(at), Config.Spark.Size)
+end
+
+-- A grenade went off at `at`: `how` is an EffectConfig entry with Sheets and a Light (Blast, Pop).
+function Effects.blast(at: Vector3, how: any)
+	for index, sheet in how.Sheets do
+		play(`blast{sheet.Image}x{index}`, sheet, CFrame.new(at), sheet.Size)
+	end
+	local glow = how.Light
+	local lamp = Instance.new("Part")
+	unseen(lamp)
+	lamp.Anchored = true
+	lamp.Transparency = 1
+	lamp.Size = Vector3.one * 0.2
+	lamp.Position = at
+	local light = Instance.new("PointLight")
+	light.Shadows = false
+	light.Range, light.Brightness, light.Color = glow.Range, glow.Brightness, glow.Color
+	light.Parent = lamp
+	lamp.Parent = parent
+	task.delay(glow.Time, lamp.Destroy, lamp)
+	count("blast")
 end
 
 -- The body part nearest a point, if one is within reach of it.
@@ -1130,6 +1175,17 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	hurt.Parent = gui
 	self.hurtTint = hurt
 
+	-- Blinded: the whole screen, over everything else.
+	local blind = Instance.new("Frame")
+	blind.Name = "Blind"
+	blind.Size = UDim2.fromScale(1 / Config.SmallestScale, 1 / Config.SmallestScale)
+	blind.BackgroundTransparency = 1
+	blind.BorderSizePixel = 0
+	blind.ZIndex = 100
+	blind.Parent = gui
+	self.blindVeil = blind
+	self.blindUntil = 0
+
 	self.crosshair = cross(gui, Config.Crosshair)
 	if Config.Crosshair.Dot then
 		local dot = Instance.new("Frame")
@@ -1389,6 +1445,24 @@ function Hud.addKey(self: any, title: string, key: string)
 	line.LayoutOrder = 100
 	line.Text = `{string.upper(title)}   {key}`
 	line.TextTransparency = Config.Dim
+end
+
+-- The player is blinded for `seconds`: the screen is all `colour`, and over the last `fade` of them (a share)
+-- sight comes back. A blinding does not shorten one that is under way.
+function Hud.blind(self: any, seconds: number, fade: number, colour: Color3)
+	local ends = os.clock() + seconds
+	if ends <= self.blindUntil then
+		return
+	end
+	self.blindUntil = ends
+	self.blindVeil.BackgroundColor3 = colour
+	self.blindVeil.BackgroundTransparency = 0
+	local back = seconds * fade
+	task.delay(seconds - back, function()
+		if self.blindUntil == ends then
+			TweenService:Create(self.blindVeil, TweenInfo.new(back, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { BackgroundTransparency = 1 }):Play()
+		end
+	end)
 end
 
 -- The player was hit.
@@ -2379,6 +2453,9 @@ local Shared = ReplicatedStorage:WaitForChild("DesertFps")
 local Config = require(script.Parent.Parent.Utility.UtilityConfig)
 local HudConfig = require(script.Parent.HudConfig)
 local Sounds = require(script.Parent.Sounds)
+local Effects = require(script.Parent.Effects)
+local EffectConfig = require(script.Parent.EffectConfig)
+local Flight = require(script.Parent.Parent.Utility.Flight)
 
 local UtilityClient = {}
 
@@ -2448,6 +2525,10 @@ local function copy(what: any): Model
 	for _, part in model:GetChildren() do
 		if part:IsA("BasePart") then
 			part.Size *= what.Size
+			local paint = part:FindFirstChildOfClass("SurfaceAppearance")
+			if paint and what.Tint then
+				paint.Color = what.Tint
+			end
 		end
 	end
 	return model
@@ -2461,9 +2542,11 @@ local function place(model: Model, frame: CFrame, size: number)
 	end
 end
 
--- A dart in flight: drawn here from where it started and how fast, for as long as the server said it flies.
--- The dart that is stuck afterwards is the server's own.
-local function fly(name: string, origin: Vector3, velocity: Vector3, seconds: number)
+-- Something thrown, in flight: drawn here for as long as the server said it flies. A dart flies one arc from
+-- where it started and how fast, and the dart that is stuck afterwards is the server's own. A grenade flies
+-- the `legs` the server worked out (Utility/Flight), tumbling, and what it does at the end the server says
+-- (burst, below).
+local function fly(name: string, origin: Vector3, velocity: Vector3, seconds: number, legs: { Flight.Leg }?)
 	local what = (Config.Utilities :: any)[name]
 	if not what then
 		return
@@ -2472,22 +2555,36 @@ local function fly(name: string, origin: Vector3, velocity: Vector3, seconds: nu
 	local started = os.clock()
 	local down = Vector3.new(0, -what.Gravity, 0)
 	local function at(t: number): CFrame
+		if legs then
+			return CFrame.new(Flight.at(legs, what.Gravity, t)) * CFrame.Angles(t * Look.Tumble, t * Look.Tumble * 0.7, 0)
+		end
 		return CFrame.lookAlong(origin + velocity * t + down * (t * t / 2), velocity + down * t) * AIM
 	end
 	place(model, at(0), what.Size)
 	model.Parent = hands.effects
-	Sounds.play(Config.Sounds.Throw, origin)
+	Sounds.play((what.Sounds and what.Sounds.Throw) or Config.Sounds.Throw, origin)
 	local flying: RBXScriptConnection
 	flying = RunService.RenderStepped:Connect(function()
 		local t = os.clock() - started
 		if t >= seconds then
 			flying:Disconnect()
 			model:Destroy()
-			Sounds.play(Config.Sounds.Stick, at(seconds).Position)
+			if not legs then
+				Sounds.play(Config.Sounds.Stick, at(seconds).Position)
+			end
 		else
 			place(model, at(t), what.Size)
 		end
 	end)
+end
+
+-- A grenade went off there.
+local function burst(name: string, at: Vector3)
+	local what = (Config.Utilities :: any)[name]
+	if what and what.Effect then
+		Effects.blast(at, (EffectConfig :: any)[what.Effect])
+		Sounds.play(what.Sounds.Burst, at)
+	end
 end
 
 -- A pulse: a bubble of the dart's light that grows and fades, and its sound.
@@ -2572,6 +2669,11 @@ function UtilityClient.start(lent: Hands)
 		show(name)
 	end)
 	remote("UtilityThrown").OnClientEvent:Connect(fly)
+	remote("UtilityBurst").OnClientEvent:Connect(burst)
+	-- A flash caught the player: `fade` is the share of it over which sight comes back.
+	remote("Blinded").OnClientEvent:Connect(function(seconds: number, fade: number)
+		hands.hud:blind(seconds, fade, Look.Blind)
+	end)
 	remote("UtilityPulse").OnClientEvent:Connect(pulse)
 	remote("Reveal").OnClientEvent:Connect(reveal)
 	remote("Spotted").OnClientEvent:Connect(function()
@@ -3129,6 +3231,8 @@ return {
 	-- is kept until it is thrown; it does not come back by itself.
 	Utility = {
 		{ Name = "recon", Price = 300, About = "Thrown, it sticks and shows you every enemy it can see, through walls." },
+		{ Name = "flash", Price = 200, About = "Bounces, then blinds everyone who can see it. Look away from your own." },
+		{ Name = "frag", Price = 300, About = "Bounces, then goes off: hurts anyone near with no cover, and breaks the town." },
 	},
 	-- Attachments (AttachmentConfig). One is bought for the weapon it is put on, and goes when that weapon
 	-- does. One that is bought can be taken off and put back for nothing, while the shop is open.
@@ -3316,6 +3420,12 @@ return {
 		},
 		["Land"] = { Takes = { { Id = 9118252696, From = 0.02 } }, Volume = 0.9, Pitch = { 0.76, 0.84 }, Near = 8, Far = 70 },
 
+		-- Grenades (Utility/UtilityConfig). None has a recording of its own yet: a frag going off is a rifle
+		-- shot played low and loud, a flash a pistol shot played high.
+		["Grenade Throw"] = { Takes = { { Id = 9119750447, Gain = 0.5, From = 0.05 } }, Volume = 0.9, Pitch = { 0.9, 1 }, Near = 5, Far = 40 },
+		["Frag Blast"] = { Takes = { { Id = 9114727608 }, { Id = 9114727563 } }, Volume = 5, Pitch = { 0.42, 0.48 }, Near = 60, Far = 600 },
+		["Flash Pop"] = { Takes = { { Id = 9114729355, From = 0.03 } }, Volume = 3, Pitch = { 1.7, 1.8 }, Near = 40, Far = 400 },
+
 		-- The recon dart (Utility/UtilityConfig). Its pulse carries further than it sees.
 		["Dart Throw"] = { Takes = { { Id = 9119750447, Gain = 0.5, From = 0.05 } }, Volume = 0.8, Pitch = { 1.3, 1.4 }, Near = 5, Far = 40 },
 		["Dart Stick"] = { Takes = { { Id = 9113160683, From = 0.58 } }, Volume = 5, Pitch = { 0.97, 1.03 }, Near = 6, Far = 60 },
@@ -3343,6 +3453,73 @@ return {
 	},
 }
 ]=] },
+	{ path = { "ReplicatedStorage", "DesertFps", "Utility", "Flight" }, class = "ModuleScript", source = [=[
+--!strict
+-- How a thrown grenade flies: an arc that bounces off what it meets until its fuse runs out. The server works
+-- the flight out once, as legs (UtilityService), and tells everyone; each client draws the grenade along them
+-- (Client/UtilityClient). The bot works one out before it throws, to see where a throw would end (Bot/).
+
+local Flight = {}
+
+-- From `t` seconds after the throw the grenade is at `from`, moving at `velocity`, until the next leg begins.
+-- `rest`: it lies still from then on.
+export type Leg = { t: number, from: Vector3, velocity: Vector3, rest: boolean? }
+
+-- The flight is worked out in steps this long.
+local STEP = 1 / 60
+-- Studs a grenade is set back from what it bounced off, so the next step does not start inside it.
+local CLEAR = 0.15
+-- Slower than this (studs a second) after a bounce off something it can lie on, it stays there.
+local SETTLE = 6
+
+-- The flight of a grenade thrown from `origin` at `velocity`: `what` gives its Gravity, how much of its speed
+-- a bounce leaves (Bounce) and how long its fuse is (Fuse). Returns its legs and where it is when the fuse
+-- runs out.
+function Flight.throw(origin: Vector3, velocity: Vector3, what: any, params: RaycastParams): ({ Leg }, Vector3)
+	local legs: { Leg } = { { t = 0, from = origin, velocity = velocity } }
+	local position, elapsed = origin, 0
+	while elapsed < what.Fuse do
+		local after = velocity - Vector3.new(0, what.Gravity * STEP, 0)
+		local move = (velocity + after) / 2 * STEP
+		local hit = workspace:Raycast(position, move, params)
+		if hit then
+			local normal = hit.Normal
+			local into = after:Dot(normal)
+			local bounced = (after - 2 * into * normal) * what.Bounce
+			local landed = elapsed + STEP * hit.Distance / math.max(move.Magnitude, 1e-6)
+			position = hit.Position + normal * CLEAR
+			if normal.Y > 0.6 and bounced.Magnitude < SETTLE then
+				table.insert(legs, { t = landed, from = position, velocity = Vector3.zero, rest = true })
+				return legs, position
+			end
+			velocity = bounced
+			table.insert(legs, { t = landed, from = position, velocity = velocity })
+			elapsed = landed
+		else
+			position, velocity, elapsed = position + move, after, elapsed + STEP
+		end
+	end
+	return legs, Flight.at(legs, what.Gravity, what.Fuse)
+end
+
+-- Where a grenade on those legs is `t` seconds after the throw.
+function Flight.at(legs: { Leg }, gravity: number, t: number): Vector3
+	local leg = legs[1]
+	for index = 2, #legs do
+		if legs[index].t > t then
+			break
+		end
+		leg = legs[index]
+	end
+	if leg.rest then
+		return leg.from
+	end
+	local since = t - leg.t
+	return leg.from + leg.velocity * since - Vector3.new(0, gravity * since * since / 2, 0)
+end
+
+return Flight
+]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Utility", "UtilityConfig" }, class = "ModuleScript", source = [=[
 --!strict
 -- Utility: what a player throws to find enemies. Read by the server (what it does) and the client (how it
@@ -3351,13 +3528,14 @@ return {
 return {
 	-- The utility there is, in the order the display lists it. In practice everyone carries a full set; in a
 	-- match a charge is bought (Shop/ShopConfig).
-	Loadout = { "recon" },
+	Loadout = { "recon", "flash", "frag" },
 
 	Utilities = {
 		-- The recon dart. Thrown, it sticks in the first thing it meets. After a moment it pulses, and with each
 		-- pulse every enemy it has a clear line to is outlined for its thrower, through walls. Everyone sees it
 		-- pulse, the enemy is told they were seen, and one shot or slash knocks it out.
 		recon = {
+			Kind = "dart",
 			Title = "Recon dart",
 			Key = Enum.KeyCode.Q,
 			-- The kit piece, and how many times as big as made it is in the game: at its true size a dart is
@@ -3384,6 +3562,63 @@ return {
 			Radius = 80,
 			Reveal = 1.5,
 		},
+
+		-- The flash. Thrown, it bounces off what it meets and pops when its Fuse runs out. Everyone with a
+		-- clear line to it is blinded, the thrower too: for Blind seconds looking at it from close by, less
+		-- from further off (Far of it at the edge of Radius), and Away of it with their back to it. Front is
+		-- how far round it still counts as looked at (the cosine of the angle off the line of sight). A
+		-- blinding shorter than Least is none at all.
+		-- Its model is the smoke grenade's, tinted, until it has one of its own.
+		flash = {
+			Kind = "flash",
+			Title = "Flash",
+			Key = Enum.KeyCode.E,
+			Model = "smoke",
+			Size = 1.6,
+			Tint = Color3.fromRGB(255, 244, 214),
+			Charges = 2,
+			Recharge = 25,
+			ThrowTime = 0.3,
+			Speed = 72,
+			Gravity = 70,
+			Bounce = 0.45,
+			Fuse = 1.1,
+			Radius = 110,
+			Blind = 2.6,
+			Far = 0.45,
+			Front = 0.25,
+			Away = 0.2,
+			Least = 0.35,
+			-- Of a blinding, the share at its end over which sight comes back.
+			Fade = 0.45,
+			Effect = "Pop",
+			Sounds = { Throw = "Grenade Throw", Burst = "Flash Pop" },
+		},
+
+		-- The frag. Thrown, it bounces and goes off when its Fuse runs out. Anyone it has a clear line to within
+		-- Radius is hurt, its thrower too: Damage beside it, falling to Edge at Radius; behind cover, nothing.
+		-- Every piece of the town within Break comes apart at once.
+		frag = {
+			Kind = "frag",
+			Title = "Frag",
+			Key = Enum.KeyCode.G,
+			Model = "smoke",
+			Size = 1.6,
+			Tint = Color3.fromRGB(150, 96, 84),
+			Charges = 1,
+			Recharge = 30,
+			ThrowTime = 0.35,
+			Speed = 64,
+			Gravity = 70,
+			Bounce = 0.4,
+			Fuse = 1.9,
+			Radius = 22,
+			Damage = 130,
+			Edge = 15,
+			Break = 9,
+			Effect = "Blast",
+			Sounds = { Throw = "Grenade Throw", Burst = "Frag Blast" },
+		},
 	},
 
 	-- How it looks.
@@ -3399,6 +3634,10 @@ return {
 		Enemy = Color3.fromRGB(232, 84, 76),
 		Fill = 0.7,
 		Fade = 0.3,
+		-- A grenade tumbles this fast in flight (radians a second).
+		Tumble = 9,
+		-- Blinded, the screen is this colour.
+		Blind = Color3.fromRGB(255, 252, 244),
 	},
 
 	-- How it sounds (Sound/SoundConfig): thrown, stuck, and each pulse, all heard where the dart is. Seen is
@@ -4345,6 +4584,7 @@ if DevConfig.TestHooks then
 	end
 	damage.Parent = DesertFps
 	Shop.testHook()
+	UtilityService.testHook()
 	-- The client makes its own hook when it sees this (WeaponClient).
 	ReplicatedStorage:WaitForChild("DesertFps"):SetAttribute("TestHooks", true)
 end
@@ -9189,7 +9429,8 @@ return HttpService:JSONDecode([=[
 ]==] },
 	{ path = { "ServerStorage", "DesertFps", "Utility", "UtilityService" }, class = "ModuleScript", source = [=[
 --!strict
--- Server side of the utility: who has how many charges, where a thrown dart goes, and what it sees.
+-- Server side of the utility: who has how many charges, where a thrown dart goes and what it sees, where a
+-- grenade bounces, whom a frag hurts and what it breaks, whom a flash blinds.
 -- A client says "I throw this, from here, that way". The server checks the claim (alive, a charge left, the
 -- throw starts at the thrower's head) and decides the rest itself: the flight, where the dart sticks, each
 -- pulse and who it shows. Only the thrower is told who was seen.
@@ -9200,8 +9441,11 @@ local ServerStorage = game:GetService("ServerStorage")
 
 local Shared = ReplicatedStorage:WaitForChild("DesertFps")
 local Config = require(Shared.Utility.UtilityConfig)
+local Flight = require(Shared.Utility.Flight)
 local WeaponConfig = require(Shared.Weapons.WeaponConfig)
 local DesertFps = (ServerStorage :: any).DesertFps
+local Breakable = require(DesertFps.Destruction.Breakable)
+local Structure = require(DesertFps.Destruction.Structure)
 local Combat = require(DesertFps.Combat.Combat)
 local KitModels = require(DesertFps.Assets.KitModels)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
@@ -9212,6 +9456,13 @@ local UtilityService = {}
 -- full set, and a used charge comes back after a while (practice). A number: that many, and none come back
 -- (the shop: they were bought).
 UtilityService.Supply = nil :: ((player: Player, name: string) -> number?)?
+-- Called when a grenade is thrown, with who threw it, its name, the legs of its flight (Utility/Flight) and
+-- where it will go off. (The bot, which has to see one coming.)
+UtilityService.Thrown = {} :: { (by: any, name: string, legs: { Flight.Leg }, ends: Vector3) -> () }
+-- Called with each pulse of a dart: whose it is, and whom it saw.
+UtilityService.Seen = {} :: { (owner: any, seen: { Model }) -> () }
+-- Called when a flash blinds someone: who, and for how many seconds.
+UtilityService.Blinded = {} :: { (victim: Model, seconds: number) -> () }
 
 -- The flight is worked out in steps this long.
 local STEP = 1 / 60
@@ -9230,6 +9481,8 @@ local devices: { [BasePart]: Device } = {}
 local remotes: { [string]: RemoteEvent } = {}
 local models: Folder -- what clients show in flight: one model for each utility's piece
 local placed: Folder -- the darts that are stuck in the town
+-- Moves on each time the town is cleared of utility: a grenade thrown before then never goes off.
+local era = 0
 
 local function isFinite(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
@@ -9269,6 +9522,8 @@ local function flight(origin: Vector3, velocity: Vector3, gravity: number, most:
 	return nil, nil, nil
 end
 
+local burst: (owner: any, name: string, at: Vector3) -> ()
+
 local function remove(device: Device)
 	if device.out then
 		return
@@ -9303,6 +9558,9 @@ local function pulse(device: Device, what: any)
 		end
 	end
 	remotes.UtilityPulse:FireAllClients(device.eye)
+	for _, heard in UtilityService.Seen do
+		task.spawn(heard, device.owner, seen)
+	end
 	if device.owner.Parent then
 		remotes.Reveal:FireClient(device.owner, seen, what.Reveal)
 	end
@@ -9367,6 +9625,91 @@ local function stick(owner: Player, name: string, hit: RaycastResult, heading: V
 	end)
 end
 
+-- A frag goes off at `at`: it hurts whoever it has a clear line to, and takes apart the town round it.
+local function blast(owner: any, what: any, at: Vector3)
+	local from = at + Vector3.new(0, 1, 0) -- off the ground it lies on
+	local params = world()
+	for _, character in Combat.all() do
+		local nearest: number? = nil
+		for _, name in SEEN_AT do
+			local part = character:FindFirstChild(name)
+			if part and part:IsA("BasePart") then
+				local to = part.Position - from
+				if to.Magnitude <= what.Radius and not workspace:Raycast(from, to, params) then
+					nearest = math.min(nearest or math.huge, to.Magnitude)
+				end
+			end
+		end
+		if nearest and character:IsA("Model") then
+			local amount = what.Damage + (what.Edge - what.Damage) * nearest / what.Radius
+			Combat.damage(character, amount, { attacker = owner, weapon = what.Title, zone = "body", from = from })
+		end
+	end
+	local done: { [Model]: boolean } = {}
+	for _, part in workspace:GetPartBoundsInRadius(from, what.Break) do
+		local device = devices[part]
+		local piece = Breakable.modelOf(part)
+		if device then
+			remove(device)
+		elseif piece then
+			if not done[piece] then
+				done[piece] = true
+				Breakable.blast(piece, from, what.Break)
+			end
+		else
+			Structure.knock(part)
+		end
+	end
+end
+
+local function flat(v: Vector3): Vector3
+	local level = Vector3.new(v.X, 0, v.Z)
+	return if level.Magnitude > 1e-3 then level.Unit else Vector3.zAxis
+end
+
+-- A flash pops at `at`: whoever has a clear line to it is blinded, longer the nearer and the more they look
+-- at it. A body carries "BlindUntil" (server time) for as long as it is.
+local function blind(what: any, at: Vector3)
+	local params = world()
+	local now = workspace:GetServerTimeNow()
+	for _, character in Combat.all() do
+		local head = character:FindFirstChild("Head")
+		if not (head and head:IsA("BasePart") and character:IsA("Model")) then
+			continue
+		end
+		local to = at - head.Position
+		if to.Magnitude > what.Radius or workspace:Raycast(head.Position, to, params) then
+			continue
+		end
+		local facing = flat(head.CFrame.LookVector):Dot(flat(to))
+		local looked = if facing >= what.Front then 1 else math.max(what.Away, (facing + 1) / (what.Front + 1))
+		local near = 1 - (1 - what.Far) * to.Magnitude / what.Radius
+		local seconds = what.Blind * looked * near
+		if seconds < what.Least then
+			continue
+		end
+		character:SetAttribute("BlindUntil", math.max((character:GetAttribute("BlindUntil") :: number?) or 0, now + seconds))
+		local victim = Players:GetPlayerFromCharacter(character)
+		if victim then
+			remotes.Blinded:FireClient(victim, seconds, what.Fade)
+		end
+		for _, heard in UtilityService.Blinded do
+			task.spawn(heard, character, seconds)
+		end
+	end
+end
+
+-- A grenade's fuse has run out, at `at`.
+function burst(owner: any, name: string, at: Vector3)
+	local what = (Config.Utilities :: any)[name]
+	remotes.UtilityBurst:FireAllClients(name, at)
+	if what.Kind == "frag" then
+		blast(owner, what, at)
+	elseif what.Kind == "flash" then
+		blind(what, at)
+	end
+end
+
 local function onUse(player: Player, name: unknown, origin: unknown, direction: unknown)
 	if typeof(name) ~= "string" or typeof(origin) ~= "Vector3" or typeof(direction) ~= "Vector3" then
 		return
@@ -9418,6 +9761,21 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 	end
 
 	local velocity = direction.Unit * what.Speed
+	if what.Kind ~= "dart" then
+		-- A grenade: everyone is told the whole flight, and at its end what it does.
+		local legs, ends = Flight.throw(origin, velocity, what, world())
+		remotes.UtilityThrown:FireAllClients(name, origin, velocity, what.Fuse, legs)
+		for _, heard in UtilityService.Thrown do
+			task.spawn(heard, player, name, legs, ends)
+		end
+		local thrown = era
+		task.delay(what.Fuse, function()
+			if era == thrown then
+				burst(player, name, ends)
+			end
+		end)
+		return
+	end
 	local after, hit, heading = flight(origin, velocity, what.Gravity, what.FlightMost)
 	-- Everyone sees it fly. Each client draws the flight itself from where it starts and how fast.
 	remotes.UtilityThrown:FireAllClients(name, origin, velocity, after or what.FlightMost)
@@ -9430,8 +9788,9 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 	end
 end
 
--- Takes away every dart that is stuck in the town.
+-- Takes away every dart that is stuck in the town, and every grenade in the air.
 function UtilityService.clear()
+	era += 1
 	local out: { [Device]: true } = {}
 	for _, device in devices do
 		out[device] = true
@@ -9469,11 +9828,35 @@ local function stock(player: Player)
 	end
 end
 
+-- For test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevUtility:Invoke(what, ...)
+--   "throw", player, name, origin, direction   as if that player threw it (every check a throw goes through)
+--   "burst", player, name, at                  that grenade of theirs goes off there, now
+--   "flight", name, origin, direction          the legs a throw would fly, and where it would go off
+function UtilityService.testHook()
+	local hook = Instance.new("BindableFunction")
+	hook.Name = "DevUtility"
+	hook.OnInvoke = function(what: string, first: any, second: any, third: any, fourth: any): any
+		if what == "throw" then
+			onUse(first, second, third, fourth)
+		elseif what == "burst" then
+			burst(first, second, third)
+		elseif what == "flight" then
+			local thrown = (Config.Utilities :: any)[first]
+			local legs, ends = Flight.throw(second, third.Unit * thrown.Speed, thrown, world())
+			return { legs = legs, ends = ends }
+		end
+		return nil
+	end
+	hook.Parent = DesertFps
+end
+
 function UtilityService.start()
 	models = Instance.new("Folder")
 	models.Name = "UtilityModels"
 	for _, what in Config.Utilities :: { [string]: any } do
-		KitModels.view(what.Model, models)
+		if not models:FindFirstChild(what.Model) then
+			KitModels.view(what.Model, models)
+		end
 	end
 	models.Parent = Shared
 
@@ -9484,7 +9867,8 @@ function UtilityService.start()
 	-- From a client: UseUtility. To clients: UtilityState (their charges), UtilityThrown and UtilityPulse
 	-- (for everyone to see), Reveal (who the thrower's dart saw), Spotted (to whoever was seen).
 	local folder = Shared:WaitForChild("Remotes")
-	for _, name in { "UseUtility", "UtilityState", "UtilityThrown", "UtilityPulse", "Reveal", "Spotted" } do
+	-- UtilityBurst (a grenade went off, for everyone to see), Blinded (to whoever a flash caught).
+	for _, name in { "UseUtility", "UtilityState", "UtilityThrown", "UtilityPulse", "Reveal", "Spotted", "UtilityBurst", "Blinded" } do
 		local remote = Instance.new("RemoteEvent")
 		remote.Name = name
 		remote.Parent = folder
@@ -10157,10 +10541,12 @@ function WeaponService.start()
 	table.insert(Combat.Died, function(victim, hit)
 		local dead = Players:GetPlayerFromCharacter(victim)
 		local humanoid = victim:FindFirstChildOfClass("Humanoid")
+		-- What killed is a weapon's name, or the title of something else that kills (a frag).
+		local weapon = (WeaponConfig.Weapons :: any)[hit.weapon]
 		remotes.Killed:FireAllClients(
 			if hit.attacker then hit.attacker.DisplayName else "",
 			if dead then dead.DisplayName elseif humanoid then humanoid.DisplayName else victim.Name,
-			(WeaponConfig.Weapons :: any)[hit.weapon].Title,
+			if weapon then weapon.Title else hit.weapon,
 			hit.zone == "head",
 			hit.through == true
 		)

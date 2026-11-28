@@ -13,6 +13,9 @@ local Shared = ReplicatedStorage:WaitForChild("DesertFps")
 local Config = require(script.Parent.Parent.Utility.UtilityConfig)
 local HudConfig = require(script.Parent.HudConfig)
 local Sounds = require(script.Parent.Sounds)
+local Effects = require(script.Parent.Effects)
+local EffectConfig = require(script.Parent.EffectConfig)
+local Flight = require(script.Parent.Parent.Utility.Flight)
 
 local UtilityClient = {}
 
@@ -82,6 +85,10 @@ local function copy(what: any): Model
 	for _, part in model:GetChildren() do
 		if part:IsA("BasePart") then
 			part.Size *= what.Size
+			local paint = part:FindFirstChildOfClass("SurfaceAppearance")
+			if paint and what.Tint then
+				paint.Color = what.Tint
+			end
 		end
 	end
 	return model
@@ -95,9 +102,11 @@ local function place(model: Model, frame: CFrame, size: number)
 	end
 end
 
--- A dart in flight: drawn here from where it started and how fast, for as long as the server said it flies.
--- The dart that is stuck afterwards is the server's own.
-local function fly(name: string, origin: Vector3, velocity: Vector3, seconds: number)
+-- Something thrown, in flight: drawn here for as long as the server said it flies. A dart flies one arc from
+-- where it started and how fast, and the dart that is stuck afterwards is the server's own. A grenade flies
+-- the `legs` the server worked out (Utility/Flight), tumbling, and what it does at the end the server says
+-- (burst, below).
+local function fly(name: string, origin: Vector3, velocity: Vector3, seconds: number, legs: { Flight.Leg }?)
 	local what = (Config.Utilities :: any)[name]
 	if not what then
 		return
@@ -106,22 +115,36 @@ local function fly(name: string, origin: Vector3, velocity: Vector3, seconds: nu
 	local started = os.clock()
 	local down = Vector3.new(0, -what.Gravity, 0)
 	local function at(t: number): CFrame
+		if legs then
+			return CFrame.new(Flight.at(legs, what.Gravity, t)) * CFrame.Angles(t * Look.Tumble, t * Look.Tumble * 0.7, 0)
+		end
 		return CFrame.lookAlong(origin + velocity * t + down * (t * t / 2), velocity + down * t) * AIM
 	end
 	place(model, at(0), what.Size)
 	model.Parent = hands.effects
-	Sounds.play(Config.Sounds.Throw, origin)
+	Sounds.play((what.Sounds and what.Sounds.Throw) or Config.Sounds.Throw, origin)
 	local flying: RBXScriptConnection
 	flying = RunService.RenderStepped:Connect(function()
 		local t = os.clock() - started
 		if t >= seconds then
 			flying:Disconnect()
 			model:Destroy()
-			Sounds.play(Config.Sounds.Stick, at(seconds).Position)
+			if not legs then
+				Sounds.play(Config.Sounds.Stick, at(seconds).Position)
+			end
 		else
 			place(model, at(t), what.Size)
 		end
 	end)
+end
+
+-- A grenade went off there.
+local function burst(name: string, at: Vector3)
+	local what = (Config.Utilities :: any)[name]
+	if what and what.Effect then
+		Effects.blast(at, (EffectConfig :: any)[what.Effect])
+		Sounds.play(what.Sounds.Burst, at)
+	end
 end
 
 -- A pulse: a bubble of the dart's light that grows and fades, and its sound.
@@ -206,6 +229,11 @@ function UtilityClient.start(lent: Hands)
 		show(name)
 	end)
 	remote("UtilityThrown").OnClientEvent:Connect(fly)
+	remote("UtilityBurst").OnClientEvent:Connect(burst)
+	-- A flash caught the player: `fade` is the share of it over which sight comes back.
+	remote("Blinded").OnClientEvent:Connect(function(seconds: number, fade: number)
+		hands.hud:blind(seconds, fade, Look.Blind)
+	end)
 	remote("UtilityPulse").OnClientEvent:Connect(pulse)
 	remote("Reveal").OnClientEvent:Connect(reveal)
 	remote("Spotted").OnClientEvent:Connect(function()

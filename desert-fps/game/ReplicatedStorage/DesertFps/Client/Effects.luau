@@ -112,6 +112,7 @@ end
 local function play(kind: string, how: any, frame: CFrame, size: number, follow: (() -> CFrame?)?): Rig
 	local rig = freeRig()
 	local emitter = rig.emitters[kind]
+	local new = emitter == nil
 	if not emitter then
 		emitter = Instance.new("ParticleEmitter")
 		emitter.Texture = content(how.Image)
@@ -135,7 +136,13 @@ local function play(kind: string, how: any, frame: CFrame, size: number, follow:
 	rig.follow = follow
 	rig.busy = os.clock() + how.Time
 	emitter.Size = NumberSequence.new(size)
-	emitter:Emit(1)
+	if new then
+		-- An emitter shows nothing it is told to emit on the frame it is made (a grenade's first blast was
+		-- only its light): it emits on the next.
+		task.delay(0, emitter.Emit, emitter, 1)
+	else
+		emitter:Emit(1)
+	end
 	count(kind)
 	return rig
 end
@@ -224,6 +231,27 @@ end
 -- A shot landed at `at`, on anything: a small spark, at once, that stays where it is.
 function Effects.landed(at: Vector3)
 	play("spark", Config.Spark, CFrame.new(at), Config.Spark.Size)
+end
+
+-- A grenade went off at `at`: `how` is an EffectConfig entry with Sheets and a Light (Blast, Pop).
+function Effects.blast(at: Vector3, how: any)
+	for index, sheet in how.Sheets do
+		play(`blast{sheet.Image}x{index}`, sheet, CFrame.new(at), sheet.Size)
+	end
+	local glow = how.Light
+	local lamp = Instance.new("Part")
+	unseen(lamp)
+	lamp.Anchored = true
+	lamp.Transparency = 1
+	lamp.Size = Vector3.one * 0.2
+	lamp.Position = at
+	local light = Instance.new("PointLight")
+	light.Shadows = false
+	light.Range, light.Brightness, light.Color = glow.Range, glow.Brightness, glow.Color
+	light.Parent = lamp
+	lamp.Parent = parent
+	task.delay(glow.Time, lamp.Destroy, lamp)
+	count("blast")
 end
 
 -- The body part nearest a point, if one is within reach of it.

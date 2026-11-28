@@ -39,6 +39,8 @@ return {
 	-- is kept until it is thrown; it does not come back by itself.
 	Utility = {
 		{ Name = "recon", Price = 300, About = "Thrown, it sticks and shows you every enemy it can see, through walls." },
+		{ Name = "flash", Price = 200, About = "Bounces, then blinds everyone who can see it. Look away from your own." },
+		{ Name = "frag", Price = 300, About = "Bounces, then goes off: hurts anyone near with no cover, and breaks the town." },
 	},
 	-- Attachments (AttachmentConfig). One is bought for the weapon it is put on, and goes when that weapon
 	-- does. One that is bought can be taken off and put back for nothing, while the shop is open.

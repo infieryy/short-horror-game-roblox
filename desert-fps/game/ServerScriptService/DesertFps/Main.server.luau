@@ -44,6 +44,7 @@ if DevConfig.TestHooks then
 	end
 	damage.Parent = DesertFps
 	Shop.testHook()
+	UtilityService.testHook()
 	-- The client makes its own hook when it sees this (WeaponClient).
 	ReplicatedStorage:WaitForChild("DesertFps"):SetAttribute("TestHooks", true)
 end

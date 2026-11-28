@@ -203,6 +203,17 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	hurt.Parent = gui
 	self.hurtTint = hurt
 
+	-- Blinded: the whole screen, over everything else.
+	local blind = Instance.new("Frame")
+	blind.Name = "Blind"
+	blind.Size = UDim2.fromScale(1 / Config.SmallestScale, 1 / Config.SmallestScale)
+	blind.BackgroundTransparency = 1
+	blind.BorderSizePixel = 0
+	blind.ZIndex = 100
+	blind.Parent = gui
+	self.blindVeil = blind
+	self.blindUntil = 0
+
 	self.crosshair = cross(gui, Config.Crosshair)
 	if Config.Crosshair.Dot then
 		local dot = Instance.new("Frame")
@@ -462,6 +473,24 @@ function Hud.addKey(self: any, title: string, key: string)
 	line.LayoutOrder = 100
 	line.Text = `{string.upper(title)}   {key}`
 	line.TextTransparency = Config.Dim
+end
+
+-- The player is blinded for `seconds`: the screen is all `colour`, and over the last `fade` of them (a share)
+-- sight comes back. A blinding does not shorten one that is under way.
+function Hud.blind(self: any, seconds: number, fade: number, colour: Color3)
+	local ends = os.clock() + seconds
+	if ends <= self.blindUntil then
+		return
+	end
+	self.blindUntil = ends
+	self.blindVeil.BackgroundColor3 = colour
+	self.blindVeil.BackgroundTransparency = 0
+	local back = seconds * fade
+	task.delay(seconds - back, function()
+		if self.blindUntil == ends then
+			TweenService:Create(self.blindVeil, TweenInfo.new(back, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { BackgroundTransparency = 1 }):Play()
+		end
+	end)
 end
 
 -- The player was hit.

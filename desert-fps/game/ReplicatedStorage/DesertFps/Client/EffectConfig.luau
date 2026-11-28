@@ -56,4 +56,21 @@ return {
 		-- A burst rides the part of a body nearest where it landed, if one is within this many studs.
 		Reach = 1.5,
 	},
+
+	-- Grenades (Utility/UtilityConfig). No sheet has been drawn for them yet: a frag going off is the muzzle
+	-- flash's blades a house wide with the landing puff behind them, a flash popping is the landing star, big
+	-- and bright. Each is a list of sheets played at once (as above, each with its Size) and a Light.
+	Blast = {
+		Sheets = {
+			{ Image = 113323198339887, Time = 0.24, Glow = 0.25, Near = 3, Size = 30 },
+			{ Image = 107694068321201, Time = 0.7, Glow = 0, Near = 1, Size = 34, Clear = 0.25 },
+		},
+		Light = { Range = 45, Brightness = 3.5, Color = Color3.fromRGB(255, 150, 70), Time = 0.16 },
+	},
+	Pop = {
+		Sheets = {
+			{ Image = 107694068321201, Time = 0.2, Glow = 1, Near = 3, Size = 18 },
+		},
+		Light = { Range = 60, Brightness = 12, Color = Color3.fromRGB(255, 250, 235), Time = 0.14 },
+	},
 }
