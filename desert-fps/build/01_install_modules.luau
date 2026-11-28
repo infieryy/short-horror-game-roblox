@@ -927,7 +927,8 @@ return Footsteps
 	{ path = { "ReplicatedStorage", "DesertFps", "Client", "Hud" }, class = "ModuleScript", source = [=[
 --!strict
 -- What the player reads off the screen: health and armor, the weapon in hand and its rounds, the crosshair,
--- being hit, and who killed whom. It only shows what it is told. A hit of the player's own is not marked
+-- being hit, who killed whom, and the duel (the score, the clock, a round's banner). It only shows what it
+-- is told. A hit of the player's own is not marked
 -- here: as in Valorant, the burst on the body (Client/Effects) and the sound say it.
 
 local TweenService = game:GetService("TweenService")
@@ -1205,6 +1206,40 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	self.noticeAt = 0
 	self.utilityLines = {} :: { [number]: TextLabel }
 
+	-- Top middle: the duel. The player's rounds, the clock, the other side's rounds; a line under them.
+	local duel = Instance.new("Frame")
+	duel.BackgroundTransparency = 1
+	duel.AnchorPoint = Vector2.new(0.5, 0)
+	duel.Position = UDim2.new(0.5, 0, 0, Config.Duel.Top)
+	duel.Size = UDim2.fromOffset(0, Config.Big)
+	duel.Parent = gui
+	local function score(colour: Color3, side: number): TextLabel
+		local number = label(duel, Config.Big, Config.Font, if side < 0 then Enum.TextXAlignment.Right else Enum.TextXAlignment.Left)
+		number.TextColor3 = colour
+		number.AnchorPoint = Vector2.new(if side < 0 then 1 else 0, 1)
+		number.Position = UDim2.new(0, side * (Config.Duel.Clock / 2 + Config.Duel.Gap), 1, 0)
+		return number
+	end
+	self.duelMine = score(Config.Accent, -1)
+	self.duelTheirs = score(Config.Harm, 1)
+	self.duelClock = label(duel, Config.Medium, Config.Font, Enum.TextXAlignment.Center)
+	self.duelClock.AnchorPoint = Vector2.new(0.5, 1)
+	self.duelClock.Position = UDim2.new(0, 0, 1, -8)
+	self.duelLine = label(duel, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Center)
+	self.duelLine.AnchorPoint = Vector2.new(0.5, 0)
+	self.duelLine.Position = UDim2.new(0, 0, 1, 4)
+	self.duelLine.TextTransparency = Config.Dim
+
+	-- Above the crosshair: a round's banner, and a smaller line under it.
+	self.bannerTitle = label(gui, Config.Banner.Size, Config.Font, Enum.TextXAlignment.Center)
+	self.bannerTitle.AnchorPoint = Vector2.new(0.5, 1)
+	self.bannerTitle.Position = UDim2.new(0.5, 0, 0.5, -Config.Banner.Above)
+	self.bannerTitle.Visible = false
+	self.bannerLine = label(gui, Config.Medium, Config.CaptionFont, Enum.TextXAlignment.Center)
+	self.bannerLine.AnchorPoint = Vector2.new(0.5, 0)
+	self.bannerLine.Position = UDim2.new(0.5, 0, 0.5, -Config.Banner.Above + 4)
+	self.bannerLine.Visible = false
+
 	-- Top right: who killed whom.
 	self.feed = block(gui, Vector2.new(1, 0), UDim2.new(1, -Config.Edge, 0, Config.Edge), Enum.FillDirection.Vertical, 6)
 	local feedLayout = self.feed:FindFirstChildOfClass("UIListLayout") :: UIListLayout
@@ -1313,6 +1348,30 @@ function Hud.notice(self: any, text: string, colour: Color3)
 	end)
 end
 
+-- The duel: the rounds the player's side has won and the other's (nil for no numbers: practice), and the
+-- line under them.
+function Hud.setDuel(self: any, mine: number?, theirs: number?, line: string)
+	self.duelMine.Text = if mine then tostring(mine) else ""
+	self.duelTheirs.Text = if theirs then tostring(theirs) else ""
+	self.duelLine.Text = line
+end
+
+-- The clock between the scores, as it should read ("1:07"), or "" for none.
+function Hud.setClock(self: any, text: string)
+	self.duelClock.Text = text
+end
+
+-- A round's banner, with a smaller line under it if there is one. No title takes it down.
+function Hud.setBanner(self: any, title: string?, line: string?, colour: Color3?)
+	self.bannerTitle.Visible = title ~= nil
+	self.bannerLine.Visible = title ~= nil and line ~= nil
+	if title then
+		self.bannerTitle.Text = title
+		self.bannerTitle.TextColor3 = colour or Config.Ink
+		self.bannerLine.Text = line or ""
+	end
+end
+
 -- A line under the weapons carried, naming a key and what it is for.
 function Hud.addKey(self: any, title: string, key: string)
 	local line = label(self.slots, Config.Small, Config.Font, Enum.TextXAlignment.Right)
@@ -1401,6 +1460,13 @@ return {
 	-- Kills listed top right: how many, and how long each stays.
 	FeedLines = 5,
 	FeedTime = 6,
+	-- The duel, top middle: the player's rounds, the clock, the other side's rounds, and a line under them.
+	-- Top is pixels from the top edge, Gap between a score and the clock, Clock the width kept for the clock
+	-- (so the scores do not shift as it counts).
+	Duel = { Top = 34, Gap = 30, Clock = 120 },
+	-- A round's banner ("ROUND 3", "ROUND WON"): its type size, and how far above the middle of the screen
+	-- its foot is. A smaller line can stand under it.
+	Banner = { Size = 84, Above = 110 },
 	-- A word under the crosshair when something happens to the player ("SPOTTED") or for them ("2 REVEALED"):
 	-- how far under, and how long it stays.
 	Notice = { Below = 78, Time = 1.4 },
@@ -1816,6 +1882,133 @@ return {
 		},
 	},
 }
+]=] },
+	{ path = { "ReplicatedStorage", "DesertFps", "Client", "RoundClient" }, class = "ModuleScript", source = [=[
+--!strict
+-- The player's side of the duel: the score, the clock and the banners, and the view from the bench. The
+-- server runs the duel and says where it has got to in attributes on ReplicatedStorage.DesertFps.Round
+-- (ServerStorage Rounds/Rounds lists them); this shows it. The player's own side is their attribute "Team".
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+local Config = require(Shared:WaitForChild("Rounds"):WaitForChild("RoundConfig"))
+local HudConfig = require(script.Parent.HudConfig)
+
+local RoundClient = {}
+
+local Words = Config.Words
+local player = Players.LocalPlayer
+local state: Instance
+local hud: any
+local phase = "practice"
+local fightSince = 0 -- when the fight began, by this client's clock
+local clockShown = ""
+
+-- Whether weapons are on safe: during the countdown nobody shoots or throws.
+function RoundClient.safe(): boolean
+	return phase == "ready"
+end
+
+local function read(name: string): any
+	return state:GetAttribute(name)
+end
+
+-- Seconds until the phase ends; nil if it has no end.
+local function left(): number?
+	local ends = read("Until") :: number
+	return if ends > 0 then math.max(0, ends - workspace:GetServerTimeNow()) else nil
+end
+
+local function minutes(seconds: number): string
+	local whole = math.ceil(seconds)
+	return `{whole // 60}:{string.format("%02d", whole % 60)}`
+end
+
+-- Everything but the clock: drawn again whenever the server says something new.
+local function show()
+	phase = read("Phase")
+	local mine = player:GetAttribute("Team") :: string?
+	local scores = { A = read("ScoreA") :: number, B = read("ScoreB") :: number }
+	local winner, reason = read("Winner") :: string, read("Reason") :: string
+	local firstTo = string.format(Words.FirstTo, Config.WinRounds)
+
+	if phase == "practice" then
+		hud:setDuel(nil, nil, `{Words.Practice}   {Words.NoOpponent}`)
+		hud:setBanner(nil)
+		return
+	end
+	-- From the bench the sides are A and B; a duelist reads their own rounds first.
+	local own, theirs = scores.A, scores.B
+	if mine == "B" then
+		own, theirs = theirs, own
+	end
+	local round = string.format(Words.Round, read("Round"))
+	hud:setDuel(own, theirs, if mine then `{round}   {firstTo}` else `{Words.Bench}   {round}`)
+
+	if phase == "ready" then
+		hud:setBanner(round, firstTo, HudConfig.Ink)
+	elseif phase == "fight" then
+		fightSince = os.clock()
+		hud:setBanner(Words.Fight, nil, HudConfig.Ink)
+	elseif phase == "over" or phase == "done" then
+		local done = phase == "done"
+		local title, colour = if done then Words.MatchOver else Words.Over, HudConfig.Ink
+		if winner == "" then
+			title = Words.Draw
+		elseif mine then
+			local won = winner == mine
+			title = if done then (if won then Words.Victory else Words.Defeat) else (if won then Words.Won else Words.Lost)
+			colour = if won then HudConfig.Accent else HudConfig.Harm
+		end
+		local why = (Words.Reasons :: any)[reason] or ""
+		if mine and winner ~= "" and winner ~= mine then
+			why = (Words.Lost :: any)[reason] or why
+		end
+		-- A match reads its score, unless it ended because someone left.
+		if done and reason ~= "left" then
+			why = `{own} : {theirs}`
+		end
+		hud:setBanner(title, if why ~= "" then why else nil, colour)
+	end
+end
+
+-- The view of someone with no body while a duel is on: down on the arena. Their own body takes it back.
+local function watch(camera: Camera)
+	local benched = phase ~= "practice" and player:GetAttribute("Team") == nil and player.Character == nil
+	if benched then
+		camera.CameraType = Enum.CameraType.Scriptable
+		camera.CFrame = read("View")
+	elseif camera.CameraType == Enum.CameraType.Scriptable then
+		camera.CameraType = Enum.CameraType.Custom
+	end
+end
+
+-- `display` is the Hud that shows it.
+function RoundClient.start(display: any, camera: Camera)
+	hud = display
+	state = Shared:WaitForChild("Round")
+	state.AttributeChanged:Connect(show)
+	player:GetAttributeChangedSignal("Team"):Connect(show)
+	show()
+
+	RunService.Heartbeat:Connect(function()
+		local seconds = left()
+		local text = if seconds and (phase == "ready" or phase == "fight") then minutes(seconds) else ""
+		if text ~= clockShown then
+			clockShown = text
+			hud:setClock(text)
+		end
+		if phase == "fight" and os.clock() - fightSince > Config.FightShown then
+			hud:setBanner(nil)
+		end
+		watch(camera)
+	end)
+end
+
+return RoundClient
 ]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Client", "Sounds" }, class = "ModuleScript", source = [=[
 --!strict
@@ -2599,8 +2792,85 @@ return {
 	-- Walking (Shift): this share of the weapon's run speed.
 	WalkFactor = 0.55,
 
-	-- Seconds from dying to standing at the spawn again, while there are no rounds.
+	-- Seconds from dying to standing at the spawn again, in practice. (In a match the next round does it.)
 	RespawnSeconds = 3,
+}
+]=] },
+	{ path = { "ReplicatedStorage", "DesertFps", "Rounds", "RoundConfig" }, class = "ModuleScript", source = [=[
+--!strict
+-- A duel: who fights, how long a round is, where it is fought and how it reads. The server runs it
+-- (ServerStorage Rounds/Rounds); the client shows it (Client/RoundClient). Times are seconds.
+return {
+	-- Players on a side. The plan has two spawn cells a side, for 2v2; only 1 has been played.
+	TeamSize = 1,
+	-- The first side to win this many rounds wins the match (the owner: "make it first to 7").
+	WinRounds = 7,
+
+	-- A round. Ready: both stand at their spawns and can look round, but not move, shoot or throw. Fight: until
+	-- one side is down or the time is up. After: the result shows before the next round. MatchAfter: the same
+	-- after the last round of a match, before the next match.
+	Ready = 5,
+	Fight = 90,
+	After = 4,
+	MatchAfter = 8,
+	-- When the time is up the side with more health left wins the round; level on health, the side with more
+	-- armor; level on both, nobody (the owner agreed to "the player with more health winning").
+
+	-- Where it is fought: arenas of the town plan (plan/town.py ARENAS: market, teahouse, dyeworks, cistern,
+	-- courtyard), in this order. The duel stays in one for RoundsEach rounds and then moves to the next; a
+	-- new match carries on from where the last one stopped. Only the Market Square is listed: the others
+	-- close and spawn the same way (build/tests/test_rounds.luau stands a round in each) but nobody has
+	-- fought in them yet.
+	Arenas = { "market" },
+	RoundsEach = 2,
+	-- The sides change ends every this many rounds, so each fights from both.
+	SwapEvery = 1,
+
+	-- What closes an arena for a round. Along each open side stands an unseen wall, Height tall, that bodies
+	-- cannot pass and shots can (there is nobody beyond it). Where a street crosses the line a Curtain shows
+	-- that it is closed: the town's turquoise, half see-through. (At 0.72 it could not be made out against
+	-- the walls' own turquoise band.)
+	Barrier = {
+		Folder = "Arena",
+		Height = 80,
+		Thickness = 2,
+		Curtain = { Height = 12, Thickness = 0.3, Color = Color3.fromRGB(72, 196, 186), Transparency = 0.45 },
+	},
+	-- Which way a side faces at its spawn: of Ways directions round the spot, the one it can see furthest
+	-- along at eye height (Eye studs above the street), inside the arena. Facing the middle of the arena put
+	-- the west side of the Market Square a stride from a house wall.
+	Facing = { Ways = 16, Eye = 5.5, Far = 200 },
+	-- Someone waiting for the next duel has no body and looks down on the arena from this high, this far
+	-- back from its middle (as a share of its shorter side).
+	Bench = { Height = 90, Back = 0.9 },
+
+	-- What the screen says. %d is the round's number, or the rounds to win.
+	Words = {
+		Practice = "PRACTICE",
+		NoOpponent = "WAITING FOR AN OPPONENT",
+		Bench = "WAITING FOR THE NEXT DUEL",
+		Round = "ROUND %d",
+		FirstTo = "FIRST TO %d",
+		Fight = "FIGHT",
+		Won = "ROUND WON",
+		Lost = "ROUND LOST",
+		Draw = "DRAW",
+		Over = "ROUND OVER",
+		Victory = "VICTORY",
+		Defeat = "DEFEAT",
+		MatchOver = "MATCH OVER",
+		-- Why a round ended as it did, under the result.
+		Reasons = {
+			kill = "",
+			time = "TIME UP: MORE HEALTH LEFT",
+			draw = "NOTHING BETWEEN YOU",
+			left = "OPPONENT LEFT",
+		},
+		-- The same, read by the side that lost the round.
+		Lost = { time = "TIME UP: LESS HEALTH LEFT" },
+	},
+	-- How long FIGHT stays up.
+	FightShown = 1.2,
 }
 ]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Sound", "SoundConfig" }, class = "ModuleScript", source = [=[
@@ -3748,7 +4018,7 @@ local DestructionConfig = require(DesertFps.Destruction.DestructionConfig)
 local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local Combat = require(DesertFps.Combat.Combat)
-local Dummies = require(DesertFps.Combat.Dummies)
+local Rounds = require(DesertFps.Rounds.Rounds)
 local TownConfig = require(DesertFps.Town.TownConfig)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
 local UtilityService = require(DesertFps.Utility.UtilityService)
@@ -3756,9 +4026,6 @@ local UtilityService = require(DesertFps.Utility.UtilityService)
 Combat.start()
 WeaponService.start()
 UtilityService.start()
-if DevConfig.Dummies then
-	Dummies.start(DevConfig.Dummies)
-end
 
 -- Buildings come down when what holds them up is destroyed.
 Structure.start(DevConfig.RebuildSeconds)
@@ -3838,17 +4105,23 @@ for _, player in Players:GetPlayers() do
 	onPlayer(player)
 end
 
--- Testing aid: stand a piece up again some time after it is completely destroyed.
+-- In practice a piece stands up again some time after it is completely destroyed (DevConfig.RebuildSeconds).
+-- In a match it stays down until the round is over, and Rounds stands the whole town up at once.
 local function rebuild(model: Instance)
-	local seconds = DevConfig.RebuildSeconds
-	if not (seconds and model:IsA("Model")) then
+	if not model:IsA("Model") then
 		return
 	end
 	local piece, origin, parent = model:GetAttribute("Piece") :: string, model.WorldPivot, model.Parent
 	local tint = model:GetAttribute("Tint") :: Color3?
 	model.Destroying:Once(function()
+		local seconds = Structure.rebuilds()
+		if not seconds then
+			return
+		end
 		task.delay(seconds, function()
-			if parent and parent:IsDescendantOf(workspace) then
+			-- Not if a match began meanwhile, nor if the piece has been stood up already.
+			local stood = not Structure.rebuilds() or Structure.stands(piece, origin.Position)
+			if not stood and parent and parent:IsDescendantOf(workspace) then
 				Breakable.place(piece, origin, parent, tint)
 			end
 		end)
@@ -3858,6 +4131,9 @@ CollectionService:GetInstanceAddedSignal(Breakable.Tag):Connect(rebuild)
 for _, model in CollectionService:GetTagged(Breakable.Tag) do
 	rebuild(model)
 end
+
+-- Last, once every player is given the practice spawn above: the duel, which gives out the bodies.
+Rounds.start(DevConfig)
 ]=] },
 	{ path = { "ServerStorage", "DesertFps", "Assets", "AssetIds" }, class = "ModuleScript", source = [=[
 --!strict
@@ -4563,7 +4839,8 @@ return Combat
 ]=] },
 	{ path = { "ServerStorage", "DesertFps", "Combat", "Dummies" }, class = "ModuleScript", source = [=[
 --!strict
--- Target dummies to shoot at while there are no opponents (DevConfig.Dummies).
+-- Target dummies to shoot at while there is nobody to fight (DevConfig.Dummies): Rounds stands them for
+-- practice and sends them away for a match.
 -- A dummy is a plain character that the server owns. It can be hurt like a player, and stands up again a
 -- moment after it dies. One that paces walks from side to side, to test shots at a moving target.
 
@@ -4584,6 +4861,10 @@ local COLOR = Color3.fromRGB(170, 160, 190)
 -- Seconds a dead dummy lies before it is cleared away.
 local LIE = 2
 
+local folder: Folder? = nil
+-- Moves on each time the dummies are stood or sent away: one that was to stand up again then does not.
+local turn = 0
+
 local function pace(humanoid: Humanoid, middle: Vector3, reach: number)
 	local side = 1
 	while humanoid.Health > 0 and humanoid.Parent do
@@ -4593,12 +4874,19 @@ local function pace(humanoid: Humanoid, middle: Vector3, reach: number)
 	end
 end
 
-local function stand(spot: Spot, folder: Instance)
+local function stand(spot: Spot, into: Instance, mine: number)
+	if mine ~= turn then
+		return
+	end
 	local looks = Instance.new("HumanoidDescription")
 	for _, part in { "Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg" } do
 		(looks :: any)[part .. "Color"] = COLOR
 	end
 	local model = Players:CreateHumanoidModelFromDescription(looks, Enum.HumanoidRigType.R15)
+	if mine ~= turn then
+		model:Destroy() -- sent away while it was being made
+		return
+	end
 	local humanoid = model:FindFirstChildOfClass("Humanoid") :: Humanoid
 	model.Name = "Dummy"
 	humanoid.DisplayName = if spot.Armor == "none" then "Dummy (no armor)" else `Dummy ({spot.Armor} armor)`
@@ -4607,7 +4895,7 @@ local function stand(spot: Spot, folder: Instance)
 	-- Middle of the plan cell, standing on the street.
 	local at = TownBuilder.cellCorner(spot.Row, spot.Column) * CFrame.new(4, humanoid.HipHeight + 1.5, 4)
 	model:PivotTo(at)
-	model.Parent = folder
+	model.Parent = into
 	local root = model:FindFirstChild("HumanoidRootPart")
 	if root and root:IsA("BasePart") then
 		root:SetNetworkOwner(nil)
@@ -4616,19 +4904,33 @@ local function stand(spot: Spot, folder: Instance)
 
 	humanoid.Died:Once(function()
 		task.delay(LIE, model.Destroy, model)
-		task.delay(CombatConfig.RespawnSeconds, stand, spot, folder)
+		task.delay(CombatConfig.RespawnSeconds, stand, spot, into, mine)
 	end)
 	if spot.Pace then
 		task.spawn(pace, humanoid, at.Position, spot.Pace)
 	end
 end
 
+-- Sends every dummy away.
+function Dummies.stop()
+	turn += 1
+	if folder then
+		folder:ClearAllChildren()
+	end
+end
+
+-- Stands a dummy at each of `spots`, in place of any that stand now.
 function Dummies.start(spots: { Spot })
-	local folder = Instance.new("Folder")
-	folder.Name = FOLDER
-	folder.Parent = workspace
+	Dummies.stop()
+	local into = folder
+	if not into then
+		into = Instance.new("Folder")
+		into.Name = FOLDER
+		into.Parent = workspace
+		folder = into
+	end
 	for _, spot in spots do
-		task.spawn(stand, spot, folder)
+		task.spawn(stand, spot, into :: Folder, turn)
 	end
 end
 
@@ -4903,8 +5205,8 @@ end
 
 -- Lets a shard go: it is thrown, tumbles, lies as rubble, fades and is removed `lifetime` seconds on.
 local function fall(part: BasePart, velocity: Vector3, lifetime: number)
-	if not part.Parent then
-		return
+	if not part:IsDescendantOf(workspace) then
+		return -- cleared away before it let go (Structure.restore)
 	end
 	part.Anchored = false
 	if RunService:IsRunning() then
@@ -5204,6 +5506,7 @@ return {
 -- on up the building. Breakable pieces crumble into their shards; loose pieces (lanterns, signs, banners,
 -- rugs) drop and lie as rubble. A shot knocks a loose piece down directly.
 -- The links are worked out once, from the boxes round the pieces as they stand (Config.Structure).
+-- Between two rounds everything is stood up again as it was built (Structure.restore).
 
 local CollectionService = game:GetService("CollectionService")
 local Debris = game:GetService("Debris")
@@ -5223,6 +5526,9 @@ type Entity = {
 	hi: Vector3,
 	instance: Instance, -- the Breakable model, lamp model or loose part standing there now
 	home: Instance, -- the folder it stands in
+	origin: CFrame, -- for a breakable piece: where it stands,
+	tint: Color3?, -- its house's shade,
+	health: number, -- and its health as built
 	breakable: boolean,
 	bearing: boolean, -- can hold other pieces up
 	span: boolean, -- a floor or roof slab
@@ -5239,8 +5545,13 @@ local random = Random.new()
 local byInstance: { [Instance]: Entity } = {}
 local bySlot: { [string]: Entity } = {}
 local roots: { Instance } = {}
+local all: { Entity } = {}
 -- Seconds until a destroyed piece is stood up again (a testing aid, DevConfig.RebuildSeconds); nil in a real round.
 local rebuildSeconds: number? = nil
+-- Moves on each time everything is stood up again: a collapse that was still running then is over.
+local era = 0
+-- Loose pieces that fell and lie as rubble.
+local fallen: { [Instance]: true } = {}
 
 local function startsWith(piece: string, names: { string }): boolean
 	for _, name in names do
@@ -5307,6 +5618,9 @@ local function newEntity(piece: string, instance: Instance, lo: Vector3, hi: Vec
 		hi = hi,
 		instance = instance,
 		home = instance.Parent :: Instance,
+		origin = if instance:IsA("Model") then instance.WorldPivot else CFrame.identity,
+		tint = instance:GetAttribute("Tint") :: Color3?,
+		health = (instance:GetAttribute("Health") :: number?) or 0,
 		breakable = breakable,
 		bearing = breakable and startsWith(piece, Rules.Bearing),
 		span = breakable and startsWith(piece, Rules.Spans),
@@ -5451,6 +5765,10 @@ local function drop(entity: Entity)
 		end
 	end
 	rubble.Parent = workspace
+	fallen[rubble] = true
+	rubble.Destroying:Once(function()
+		fallen[rubble] = nil
+	end)
 	for _, part in parts do
 		part.Anchored = false
 		TweenService:Create(part, fade, { Transparency = 1 }):Play()
@@ -5505,7 +5823,12 @@ local function settle(gone: Entity)
 		if firm[entity] == nil then
 			entity.down = true
 			local away = ((entity.lo + entity.hi) / 2 - from).Magnitude
-			task.delay(away / Rules.Speed, bringDown, entity)
+			local now = era
+			task.delay(away / Rules.Speed, function()
+				if era == now then
+					bringDown(entity)
+				end
+			end)
 		end
 	end
 end
@@ -5641,7 +5964,59 @@ function Structure.register(root: Instance, groundY: number): { pieces: number, 
 	end
 
 	table.insert(roots, root)
+	table.move(entities, 1, #entities, #all + 1, all)
 	return { pieces = #entities, links = links, unheld = unheld }
+end
+
+-- Stands everything up again as it was built: what came down, and what was only damaged. Rubble is cleared
+-- away. Returns how many pieces had to be stood up or mended.
+function Structure.restore(): number
+	era += 1
+	local count = 0
+	for _, entity in all do
+		if not entity.home:IsDescendantOf(workspace) then
+			continue
+		end
+		if entity.breakable then
+			local standing = entity.instance
+			local whole = standing.Parent ~= nil
+				and standing:GetAttribute("Health") == entity.health
+				and standing:GetAttribute("Cracks") == nil
+			if entity.down or not whole then
+				byInstance[standing] = nil
+				standing:Destroy() -- with its rubble, if it is lying about
+				local fresh = Breakable.place(entity.piece, entity.origin, entity.home, entity.tint)
+				entity.instance = fresh
+				byInstance[fresh] = entity
+				entity.down = false
+				count += 1
+			end
+		elseif entity.down then
+			entity.down = false
+			entity.back = 0
+			entity.instance.Parent = entity.home
+			count += 1
+		end
+	end
+	for rubble in fallen do
+		rubble:Destroy()
+	end
+	return count
+end
+
+-- Whether the piece of that name built at `at` is one of the structure's and stands now.
+function Structure.stands(piece: string, at: Vector3): boolean
+	local entity = bySlot[slot(piece, at)]
+	return entity ~= nil and not entity.down
+end
+
+-- Seconds until a destroyed piece is stood up again by itself, or nil if it stays down (a round).
+function Structure.rebuilds(): number?
+	return rebuildSeconds
+end
+
+function Structure.setRebuild(seconds: number?)
+	rebuildSeconds = seconds
 end
 
 -- Starts listening: pieces that crumble bring down what they held. Call once, before any register().
@@ -5662,15 +6037,18 @@ return Structure
 ]=] },
 	{ path = { "ServerStorage", "DesertFps", "DevConfig" }, class = "ModuleScript", source = [=[
 --!strict
--- Switches for testing while the game has no rounds, teams or loadouts. Set them all to nil for the real game.
+-- What practice is like: the game while there are too few players for a duel (Rounds/Rounds), which is
+-- also how it is tested alone in Studio. A match uses none of it but TestHooks.
 return {
-	-- Every player spawns on this SpawnLocation (a path under Workspace) if it exists.
+	-- A player in practice spawns on this SpawnLocation (a path under Workspace) if it exists.
 	SpawnPath = { "Buildings", "Spawn" } :: { string }?,
-	-- Seconds after a breakable piece is completely destroyed before it is stood up again.
+	-- Seconds after a breakable piece is completely destroyed before it is stood up again. (In a match what is
+	-- broken stays broken until the round is over.)
 	RebuildSeconds = 30 :: number?,
 	-- Lets a test script reach the running game: ServerStorage.DesertFps.DevDamage:Invoke(part, amount) does
-	-- to `part` what a shot of that strength would. (Studio's command bar gets its own copies of the modules,
-	-- so a test cannot call Breakable itself and have the running game notice.)
+	-- to `part` what a shot of that strength would, and DevRound drives a duel (Rounds/Rounds). (Studio's
+	-- command bar gets its own copies of the modules, so a test cannot call Breakable itself and have the
+	-- running game notice.) Set it to nil for the real game.
 	TestHooks = true :: boolean?,
 	-- Target dummies to shoot at: the plan cell each stands in, its armor (CombatConfig.Armor), and how many
 	-- studs it paces from side to side, if it does. The cells are clear of stalls and goods: south of the dev
@@ -7199,6 +7577,710 @@ local HttpService = game:GetService("HttpService")
 return HttpService:JSONDecode([=[
 {"zones":{"market":[{"name":"lane 1, A to B","from":"A","plan_s":14.45,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,13],[0,5,12],[0,6,11],[0,7,10],[0,8,9],[0,9,9],[0,10,9],[0,11,9],[0,12,9],[0,13,9],[0,14,9],[0,15,9],[0,16,9],[0,17,9],[0,18,9],[0,18,10],[0,19,11],[0,20,11],[0,21,11],[0,22,11],[0,23,11],[0,24,11],[0,25,12],[0,26,13]]},{"name":"lane 2, A to B","from":"A","plan_s":14.74,"path":[[0,1,14],[0,2,15],[0,3,15],[0,4,15],[0,5,15],[0,6,15],[0,7,15],[0,8,16],[0,8,17],[0,9,18],[0,10,18],[0,11,18],[0,12,18],[0,13,18],[0,14,18],[0,15,18],[0,16,18],[0,17,18],[0,18,18],[0,19,18],[0,20,17],[0,21,17],[0,22,17],[0,23,17],[0,24,17],[0,25,16],[0,26,15],[0,26,14]]},{"name":"lane 3, A to B","from":"A","plan_s":20.04,"path":[[0,1,14],[0,1,15],[0,1,16],[0,2,17],[0,3,17],[0,4,17],[0,5,17],[0,5,18],[0,5,19],[0,5,20],[0,5,21],[0,5,22],[0,5,23],[0,6,23],[0,7,23],[0,8,23],[0,9,23],[0,10,23],[0,11,23],[0,12,23],[0,13,23],[0,14,23],[0,15,23],[0,16,23],[0,17,23],[0,18,23],[0,19,23],[0,20,22],[0,21,22],[0,22,22],[0,23,21],[0,24,20],[0,25,19],[0,25,18],[0,25,17],[0,26,17],[0,26,16],[0,26,15],[0,26,14]]},{"name":"A to meet point","from":"A","plan_s":7.12,"path":[[0,1,14],[0,2,14],[0,3,14],[0,4,14],[0,5,14],[0,6,14],[0,7,15],[0,8,16],[0,8,17],[0,9,18],[0,10,18],[0,11,18],[0,12,18],[0,13,18]]},{"name":"B to meet point","from":"B","plan_s":7.33,"path":[[0,26,14],[0,25,14],[0,24,14],[0,23,14],[0,22,15],[0,21,16],[0,20,17],[0,19,18],[0,18,18],[0,17,18],[0,16,18],[0,15,18],[0,14,18],[0,13,18]]},{"name":"A up the ladder at row 3, col 18 (2-story roof)","from":"A","plan_s":5.0,"path":[[0,1,14],[0,1,15],[0,2,16],[0,3,17],[0,3,18],[2,2,18]]},{"name":"A up the ladder at row 10, col 3 (1-story roof)","from":"A","plan_s":9.23,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,13],[0,5,12],[0,6,11],[0,7,10],[0,7,9],[0,7,8],[0,7,7],[0,7,6],[0,8,5],[0,9,4],[0,10,3],[1,10,2]]},{"name":"B up the ladder at row 17, col 24 (1-story roof)","from":"B","plan_s":9.23,"path":[[0,26,14],[0,25,14],[0,24,14],[0,23,14],[0,22,15],[0,21,16],[0,20,17],[0,20,18],[0,20,19],[0,20,20],[0,20,21],[0,19,22],[0,18,23],[0,17,24],[1,17,25]]},{"name":"B up the ladder at row 24, col 9 (2-story roof)","from":"B","plan_s":5.0,"path":[[0,26,13],[0,26,12],[0,25,11],[0,24,10],[0,24,9],[2,23,9]]}],"teahouse":[{"name":"lane 1, A to B","from":"A","plan_s":13.74,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,11,6],[0,10,7],[0,10,8],[0,9,8],[0,9,9],[0,9,10],[0,9,11],[0,9,12],[0,9,13],[0,9,14],[0,9,15],[0,9,16],[0,10,17],[0,11,17],[0,11,18],[0,11,19],[0,11,20],[0,11,21],[0,11,22],[0,12,23],[0,13,24],[0,14,25]]},{"name":"lane 2, A to B","from":"A","plan_s":14.04,"path":[[0,13,2],[0,14,3],[0,14,4],[0,14,5],[0,15,6],[0,16,7],[0,16,8],[0,16,9],[0,16,10],[0,17,10],[0,18,11],[0,18,12],[0,18,13],[0,18,14],[0,18,15],[0,18,16],[0,18,17],[0,18,18],[0,18,19],[0,17,19],[0,17,20],[0,16,21],[0,16,22],[0,16,23],[0,16,24],[0,16,25],[0,15,25]]},{"name":"lane 3, A to B","from":"A","plan_s":23.56,"path":[[0,13,1],[0,14,1],[0,15,1],[0,16,1],[0,17,2],[0,18,3],[0,19,3],[0,20,4],[0,21,4],[0,22,5],[1,22,6],[1,22,7],[1,22,8],[1,22,9],[1,22,10],[1,22,11],[1,22,12],[1,22,13],[1,22,14],[1,22,15],[1,22,16],[1,22,17],[1,22,18],[1,22,19],[1,22,20],[1,22,21],[0,22,22],[0,21,22],[0,20,22],[0,20,21],[0,19,21],[0,18,21],[0,17,21],[0,16,21],[0,15,20],[0,14,20],[0,13,21],[0,13,22],[0,13,23],[0,12,24],[0,11,25],[0,12,26],[0,13,26],[0,14,26]]},{"name":"A to meet point","from":"A","plan_s":6.83,"path":[[0,13,2],[0,13,3],[0,13,4],[0,14,5],[0,15,6],[0,16,7],[0,16,8],[0,16,9],[0,16,10],[0,17,10],[0,18,11],[0,18,12],[0,18,13]]},{"name":"B to meet point","from":"B","plan_s":6.91,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,16,21],[0,17,20],[0,17,19],[0,18,19],[0,18,18],[0,18,17],[0,18,16],[0,18,15],[0,18,14],[0,18,13]]},{"name":"A up the stairs at row 5, col 4 (1-story roof)","from":"A","plan_s":6.51,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,11,6],[0,10,6],[0,9,6],[0,8,6],[0,7,6],[0,7,5],[0,6,5],[0,5,4],[1,5,3]]},{"name":"A up the stairs at row 5, col 5 (1-story roof)","from":"A","plan_s":6.31,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,11,6],[0,10,6],[0,9,6],[0,8,6],[0,7,6],[0,7,5],[0,6,5],[0,5,5],[1,5,6]]},{"name":"B up the stairs at row 5, col 22 (1-story roof)","from":"B","plan_s":5.72,"path":[[0,14,25],[0,13,25],[0,12,25],[0,11,25],[0,10,25],[0,9,25],[0,8,24],[0,7,23],[0,6,23],[0,5,22],[1,5,21]]},{"name":"B up the stairs at row 5, col 23 (1-story roof)","from":"B","plan_s":5.51,"path":[[0,14,25],[0,13,25],[0,12,25],[0,11,25],[0,10,25],[0,9,25],[0,8,24],[0,7,23],[0,6,23],[0,5,23],[1,5,24]]},{"name":"A up the stairs at row 22, col 4 (1-story roof)","from":"A","plan_s":5.51,"path":[[0,13,2],[0,14,2],[0,15,2],[0,16,2],[0,17,2],[0,18,2],[0,19,3],[0,20,4],[0,21,4],[0,22,4],[1,22,3]]},{"name":"A up the stairs at row 22, col 5 (1-story roof)","from":"A","plan_s":5.72,"path":[[0,13,2],[0,14,2],[0,15,2],[0,16,2],[0,17,2],[0,18,2],[0,19,3],[0,20,4],[0,21,4],[0,22,5],[1,22,6]]},{"name":"B up the stairs at row 22, col 22 (1-story roof)","from":"B","plan_s":6.31,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,16,21],[0,17,21],[0,18,21],[0,19,21],[0,20,21],[0,20,22],[0,21,22],[0,22,22],[1,22,21]]},{"name":"B up the stairs at row 22, col 23 (1-story roof)","from":"B","plan_s":6.51,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,16,21],[0,17,21],[0,18,21],[0,19,21],[0,20,21],[0,20,22],[0,21,22],[0,22,23],[1,22,24]]}],"courtyard":[{"name":"lane 1, A to B","from":"A","plan_s":14.36,"path":[[0,1,13],[0,2,12],[0,3,11],[0,4,11],[0,5,11],[0,6,11],[0,7,11],[0,8,11],[0,9,11],[0,10,11],[0,11,11],[0,12,11],[0,13,11],[0,14,11],[0,15,11],[0,16,11],[0,17,12],[0,18,12],[0,19,13],[0,20,13],[0,21,14],[0,22,15],[0,23,16],[0,24,16],[0,25,15],[0,26,14]]},{"name":"lane 2, A to B","from":"A","plan_s":24.45,"path":[[0,1,13],[0,1,12],[0,1,11],[0,1,10],[0,1,9],[0,1,8],[0,1,7],[0,2,6],[0,2,5],[0,3,4],[0,3,3],[0,4,3],[0,5,3],[0,6,3],[0,7,2],[0,8,1],[0,9,1],[0,10,1],[0,10,2],[0,10,3],[0,11,3],[0,12,3],[0,13,3],[0,14,3],[0,15,3],[0,16,3],[0,17,3],[0,18,3],[0,19,3],[0,20,3],[0,21,3],[0,21,2],[0,21,1],[0,22,1],[0,23,1],[0,23,2],[0,24,3],[0,24,4],[0,24,5],[0,25,6],[0,25,7],[0,25,8],[0,25,9],[0,25,10],[0,25,11],[0,26,12],[0,26,13]]},{"name":"lane 3, A to B","from":"A","plan_s":24.45,"path":[[0,1,14],[0,1,15],[0,1,16],[0,1,17],[0,1,18],[0,1,19],[0,1,20],[0,2,21],[0,3,22],[0,3,23],[0,3,24],[0,3,25],[0,4,26],[0,5,26],[0,6,26],[0,6,25],[0,6,24],[0,7,24],[0,8,24],[0,9,24],[0,10,24],[0,11,24],[0,12,24],[0,13,24],[0,14,24],[0,15,24],[0,16,24],[0,17,24],[0,17,25],[0,17,26],[0,18,26],[0,19,26],[0,20,26],[0,21,26],[0,22,26],[0,23,25],[0,24,24],[0,24,23],[0,24,22],[0,25,21],[0,25,20],[0,25,19],[0,25,18],[0,26,17],[0,26,16],[0,26,15],[0,26,14]]},{"name":"A to meet point","from":"A","plan_s":6.95,"path":[[0,1,13],[0,2,12],[0,3,11],[0,4,11],[0,5,12],[0,6,13],[0,7,13],[0,8,13],[0,9,14],[0,10,15],[0,11,16],[0,12,16]]},{"name":"B to meet point","from":"B","plan_s":7.41,"path":[[0,26,14],[0,25,15],[0,24,16],[0,23,16],[0,22,16],[0,21,16],[0,20,16],[0,19,16],[0,18,16],[0,17,16],[0,16,16],[0,15,16],[0,14,16],[0,13,16],[0,12,16]]},{"name":"A up the ladder at row 6, col 3 (1-story roof)","from":"A","plan_s":7.64,"path":[[0,1,13],[0,2,12],[0,3,11],[0,4,11],[0,5,11],[0,6,10],[0,6,9],[0,7,9],[0,8,9],[1,8,8],[1,8,7],[1,8,6],[1,7,5],[1,6,4]]},{"name":"A up the stairs at row 8, col 9 (1-story roof)","from":"A","plan_s":5.22,"path":[[0,1,13],[0,2,12],[0,3,11],[0,4,11],[0,5,11],[0,6,10],[0,6,9],[0,7,9],[0,8,9],[1,7,9]]},{"name":"B up the stairs at row 19, col 18 (1-story roof)","from":"B","plan_s":5.22,"path":[[0,26,14],[0,25,15],[0,24,16],[0,23,16],[0,22,16],[0,21,17],[0,21,18],[0,20,18],[0,19,18],[1,20,18]]},{"name":"B up the ladder at row 21, col 24 (1-story roof)","from":"B","plan_s":7.64,"path":[[0,26,14],[0,25,15],[0,24,16],[0,23,16],[0,22,16],[0,21,17],[0,21,18],[0,20,18],[0,19,18],[1,19,19],[1,19,20],[1,19,21],[1,20,22],[1,21,23]]}],"dyeworks":[{"name":"lane 1, A to B","from":"A","plan_s":11.91,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,12,6],[0,12,7],[0,12,8],[0,12,9],[0,12,10],[0,12,11],[0,12,12],[0,12,13],[0,12,14],[0,12,15],[0,12,16],[0,12,17],[0,12,18],[0,12,19],[0,12,20],[0,12,21],[0,12,22],[0,12,23],[0,13,24],[0,14,25]]},{"name":"lane 2, A to B","from":"A","plan_s":12.62,"path":[[0,13,2],[0,14,3],[0,14,4],[0,14,5],[0,14,6],[0,14,7],[0,14,8],[0,14,9],[0,15,10],[0,15,11],[0,15,12],[0,15,13],[0,15,14],[0,15,15],[0,15,16],[0,15,17],[0,16,18],[0,16,19],[0,16,20],[0,16,21],[0,16,22],[0,16,23],[0,16,24],[0,16,25],[0,15,25]]},{"name":"lane 3, A to B","from":"A","plan_s":14.54,"path":[[0,12,2],[0,11,2],[0,11,3],[0,11,4],[0,11,5],[0,10,6],[0,10,7],[0,9,8],[0,9,9],[0,9,10],[0,9,11],[0,9,12],[0,9,13],[0,9,14],[0,9,15],[0,9,16],[0,9,17],[0,9,18],[0,9,19],[0,9,20],[0,9,21],[0,9,22],[0,9,23],[0,10,24],[0,11,25],[0,12,26],[0,13,26],[0,14,26]]},{"name":"A to meet point","from":"A","plan_s":5.91,"path":[[0,13,2],[0,13,3],[0,13,4],[0,13,5],[0,13,6],[0,13,7],[0,13,8],[0,14,9],[0,15,10],[0,15,11],[0,15,12],[0,15,13]]},{"name":"B to meet point","from":"B","plan_s":6.0,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,15,21],[0,15,20],[0,15,19],[0,15,18],[0,15,17],[0,15,16],[0,15,15],[0,15,14],[0,15,13]]},{"name":"B up the stairs at row 2, col 19 (1-story roof)","from":"B","plan_s":8.03,"path":[[0,14,25],[0,13,25],[0,12,25],[0,11,25],[0,10,25],[0,9,25],[0,8,24],[0,7,23],[1,6,23],[1,5,23],[1,4,22],[1,3,21],[1,2,20]]},{"name":"B up the ladder at row 7, col 23 (1-story roof)","from":"B","plan_s":5.41,"path":[[0,14,25],[0,13,25],[0,12,25],[0,11,25],[0,10,25],[0,9,25],[0,8,24],[0,7,23],[1,6,23]]},{"name":"A up the stairs at row 10, col 5 (1-story roof)","from":"A","plan_s":2.81,"path":[[0,12,2],[0,12,3],[0,12,4],[0,11,5],[0,10,5],[1,9,5]]},{"name":"B up the stairs at row 17, col 22 (1-story roof)","from":"B","plan_s":2.81,"path":[[0,15,25],[0,15,24],[0,15,23],[0,16,22],[0,17,22],[1,18,22]]},{"name":"A up the ladder at row 20, col 4 (1-story roof)","from":"A","plan_s":5.41,"path":[[0,13,2],[0,14,2],[0,15,2],[0,16,2],[0,17,2],[0,18,2],[0,19,3],[0,20,4],[1,21,4]]},{"name":"A up the stairs at row 25, col 8 (1-story roof)","from":"A","plan_s":8.03,"path":[[0,13,2],[0,14,2],[0,15,2],[0,16,2],[0,17,2],[0,18,2],[0,19,3],[0,20,4],[1,21,4],[1,22,4],[1,23,5],[1,24,6],[1,25,7]]}],"cistern":[{"name":"lane 1, A to B","from":"A","plan_s":14.99,"path":[[0,1,13],[0,2,13],[0,3,12],[0,4,11],[0,5,11],[0,6,11],[0,7,10],[0,8,10],[0,9,9],[0,10,8],[0,11,7],[0,12,7],[0,13,7],[0,14,7],[0,15,7],[0,16,7],[0,17,8],[0,18,9],[0,19,9],[0,20,10],[0,21,11],[0,22,11],[0,23,11],[0,24,12],[0,25,12],[0,26,13]]},{"name":"lane 2, A to B","from":"A","plan_s":15.28,"path":[[0,1,14],[0,2,15],[0,3,15],[0,4,16],[0,5,16],[0,6,16],[0,7,17],[0,8,17],[0,9,18],[0,10,19],[0,11,20],[0,12,20],[0,13,20],[0,14,20],[0,15,20],[0,16,20],[0,17,19],[0,18,18],[0,19,18],[0,20,17],[0,21,16],[0,22,16],[0,23,16],[0,24,15],[0,25,15],[0,26,15],[0,26,14]]},{"name":"lane 3, A to B","from":"A","plan_s":20.33,"path":[[0,1,13],[0,1,12],[0,2,12],[0,3,12],[0,3,11],[0,3,10],[0,4,9],[0,5,8],[0,6,8],[0,7,7],[0,8,7],[0,9,6],[0,10,5],[0,11,5],[0,12,4],[0,13,4],[0,14,4],[0,15,4],[0,16,4],[0,17,5],[0,18,6],[0,19,6],[0,20,7],[0,21,8],[0,22,8],[0,23,8],[0,24,9],[0,24,10],[0,24,11],[0,24,12],[0,25,12],[0,26,12],[0,26,13]]},{"name":"A to meet point","from":"A","plan_s":7.24,"path":[[0,1,13],[0,2,13],[0,3,12],[0,4,11],[0,5,11],[0,6,11],[0,7,10],[0,8,10],[0,9,9],[0,10,8],[0,11,7],[0,12,7],[0,13,7]]},{"name":"B to meet point","from":"B","plan_s":7.74,"path":[[0,26,13],[0,25,13],[0,24,12],[0,23,11],[0,22,11],[0,21,11],[0,20,10],[0,19,10],[0,18,9],[0,17,8],[0,16,7],[0,15,7],[0,14,7],[0,13,7]]}],"gate":[{"name":"lane 1, A to B","from":"A","plan_s":16.33,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,13],[0,5,13],[0,6,13],[0,7,12],[0,8,11],[0,8,10],[0,9,10],[0,10,10],[0,10,11],[0,10,12],[0,11,12],[0,12,12],[0,13,12],[0,14,12],[0,15,12],[0,16,12],[0,17,12],[0,17,11],[0,17,10],[0,18,10],[0,19,10],[0,19,11],[0,20,11],[0,21,11],[0,22,11],[0,23,11],[0,24,11],[0,25,12],[0,26,13]]},{"name":"lane 2, A to B","from":"A","plan_s":16.62,"path":[[0,1,14],[0,2,15],[0,3,15],[0,4,15],[0,5,15],[0,6,15],[0,7,15],[0,8,16],[0,8,17],[0,9,17],[0,10,17],[0,10,16],[0,10,15],[0,11,15],[0,12,15],[0,13,15],[0,14,15],[0,15,15],[0,16,15],[0,17,15],[0,17,16],[0,17,17],[0,18,17],[0,19,17],[0,19,16],[0,20,16],[0,21,16],[0,22,16],[0,23,16],[0,24,16],[0,25,16],[0,26,15],[0,26,14]]},{"name":"lane 3, A to B","from":"A","plan_s":18.4,"path":[[0,1,13],[0,1,12],[0,2,11],[0,3,11],[0,4,11],[0,5,11],[0,6,10],[0,6,9],[0,7,8],[0,8,7],[0,9,6],[0,10,5],[0,11,4],[0,12,3],[0,13,3],[0,14,3],[0,15,3],[0,15,4],[0,16,5],[0,17,6],[0,18,6],[0,19,6],[0,20,6],[0,21,6],[0,22,7],[0,23,8],[0,24,8],[0,25,9],[0,26,10],[0,26,11],[0,26,12],[0,26,13]]},{"name":"A to meet point","from":"A","plan_s":7.91,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,13],[0,5,13],[0,6,13],[0,7,12],[0,8,11],[0,8,10],[0,9,10],[0,10,10],[0,10,11],[0,10,12],[0,11,12],[0,12,12],[0,13,12]]},{"name":"B to meet point","from":"B","plan_s":8.41,"path":[[0,26,13],[0,25,13],[0,24,13],[0,23,13],[0,22,13],[0,21,13],[0,20,12],[0,19,11],[0,19,10],[0,18,10],[0,17,10],[0,17,11],[0,17,12],[0,16,12],[0,15,12],[0,14,12],[0,13,12]]},{"name":"A up the ladder at row 6, col 22 (1-story roof)","from":"A","plan_s":6.53,"path":[[0,1,14],[0,1,15],[0,1,16],[0,2,17],[0,3,18],[0,4,19],[0,5,20],[0,6,21],[0,6,22],[1,5,22]]},{"name":"A up the stairs at row 12, col 6 (1-story roof)","from":"A","plan_s":7.84,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,12],[0,5,11],[0,6,10],[0,6,9],[0,7,9],[0,8,9],[0,9,9],[0,10,8],[0,11,7],[0,12,6],[1,13,6]]},{"name":"B up the stairs at row 15, col 21 (1-story roof)","from":"B","plan_s":7.84,"path":[[0,26,14],[0,25,14],[0,24,14],[0,23,15],[0,22,16],[0,21,17],[0,21,18],[0,20,18],[0,19,18],[0,18,18],[0,17,19],[0,16,20],[0,15,21],[1,14,21]]},{"name":"B up the ladder at row 21, col 5 (1-story roof)","from":"B","plan_s":6.53,"path":[[0,26,13],[0,26,12],[0,26,11],[0,25,10],[0,24,9],[0,23,8],[0,22,7],[0,21,6],[0,21,5],[1,20,5]]}],"rooftops":[{"name":"lane 1, A to B","from":"A","plan_s":11.91,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,12,6],[0,12,7],[0,12,8],[0,12,9],[0,12,10],[0,12,11],[0,12,12],[0,12,13],[0,12,14],[0,12,15],[0,13,16],[0,14,17],[0,14,18],[0,14,19],[0,14,20],[0,14,21],[0,14,22],[0,14,23],[0,14,24],[0,14,25]]},{"name":"lane 2, A to B","from":"A","plan_s":20.21,"path":[[0,13,2],[0,14,2],[0,15,3],[0,16,4],[0,16,5],[0,17,5],[0,18,5],[0,19,5],[0,20,5],[0,21,5],[0,22,5],[1,22,6],[1,22,7],[1,22,8],[1,22,9],[1,22,10],[1,21,10],[1,20,10],[1,19,10],[1,18,10],[1,18,11],[1,18,12],[1,18,13],[1,18,14],[1,18,15],[1,18,16],[1,18,17],[1,18,18],[1,18,19],[1,18,20],[1,17,21],[0,17,22],[0,16,22],[0,16,23],[0,16,24],[0,16,25],[0,16,26],[0,15,26]]},{"name":"lane 3, A to B","from":"A","plan_s":19.97,"path":[[0,12,2],[0,11,2],[0,11,3],[0,11,4],[0,11,5],[0,10,5],[1,10,6],[1,10,7],[1,10,8],[1,10,9],[1,9,10],[1,9,11],[1,9,12],[1,9,13],[1,9,14],[1,9,15],[1,9,16],[1,9,17],[1,8,17],[1,7,17],[1,6,17],[1,5,17],[1,5,18],[1,5,19],[1,5,20],[1,5,21],[0,5,22],[0,6,22],[0,7,22],[0,8,22],[0,9,22],[0,10,22],[0,11,22],[0,11,23],[0,11,24],[0,11,25],[0,12,26],[0,13,26],[0,14,26]]},{"name":"A to meet point","from":"A","plan_s":5.91,"path":[[0,13,2],[0,13,3],[0,13,4],[0,13,5],[0,13,6],[0,13,7],[0,13,8],[0,13,9],[0,13,10],[0,14,11],[0,15,12],[0,15,13]]},{"name":"B to meet point","from":"B","plan_s":6.0,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,15,21],[0,15,20],[0,15,19],[0,15,18],[0,15,17],[0,15,16],[0,15,15],[0,15,14],[0,15,13]]},{"name":"A up the ladder at row 2, col 5 (1-story roof)","from":"A","plan_s":7.22,"path":[[0,12,2],[0,12,3],[0,12,4],[0,11,5],[0,10,5],[1,10,4],[1,9,4],[1,8,4],[1,7,3],[1,6,3],[1,5,3],[1,4,3],[1,3,3],[1,2,4]]},{"name":"A up the ladder at row 2, col 5 (2-story roof)","from":"A","plan_s":8.79,"path":[[0,12,2],[0,12,3],[0,12,4],[0,11,5],[0,10,5],[0,9,5],[0,8,5],[0,7,5],[0,6,5],[0,5,5],[0,4,5],[0,3,5],[0,2,5],[2,2,6]]},{"name":"B up the ladder at row 5, col 22 (1-story roof)","from":"B","plan_s":6.91,"path":[[0,14,25],[0,13,25],[0,12,24],[0,11,23],[0,11,22],[0,10,22],[0,9,22],[0,8,22],[0,7,22],[0,6,22],[0,5,22],[1,5,21]]},{"name":"A up the stairs at row 10, col 5 (1-story roof)","from":"A","plan_s":2.81,"path":[[0,12,2],[0,12,3],[0,12,4],[0,11,5],[0,10,5],[1,10,4]]},{"name":"A up the ladder at row 13, col 12 (3-story roof)","from":"A","plan_s":8.67,"path":[[0,13,2],[0,13,3],[0,13,4],[0,13,5],[0,13,6],[0,13,7],[0,13,8],[0,13,9],[0,13,10],[0,13,11],[0,13,12],[3,13,13]]},{"name":"B up the ladder at row 14, col 15 (3-story roof)","from":"B","plan_s":8.67,"path":[[0,14,25],[0,14,24],[0,14,23],[0,14,22],[0,14,21],[0,14,20],[0,14,19],[0,14,18],[0,14,17],[0,14,16],[0,14,15],[3,14,14]]},{"name":"B up the stairs at row 17, col 22 (1-story roof)","from":"B","plan_s":2.81,"path":[[0,15,25],[0,15,24],[0,15,23],[0,16,22],[0,17,22],[1,17,21]]},{"name":"A up the ladder at row 22, col 5 (1-story roof)","from":"A","plan_s":6.91,"path":[[0,13,2],[0,14,2],[0,15,3],[0,16,4],[0,16,5],[0,17,5],[0,18,5],[0,19,5],[0,20,5],[0,21,5],[0,22,5],[1,22,4]]},{"name":"B up the ladder at row 25, col 22 (2-story roof)","from":"B","plan_s":8.79,"path":[[0,15,25],[0,15,24],[0,15,23],[0,16,22],[0,17,22],[0,18,22],[0,19,22],[0,20,22],[0,21,22],[0,22,22],[0,23,22],[0,24,22],[0,25,22],[2,25,21]]},{"name":"B up the ladder at row 25, col 22 (1-story roof)","from":"B","plan_s":7.22,"path":[[0,15,25],[0,15,24],[0,15,23],[0,16,22],[0,17,22],[1,17,23],[1,18,23],[1,19,23],[1,20,24],[1,21,24],[1,22,24],[1,23,24],[1,24,24],[1,25,23]]}]},"towns":{"town":{"teahouse":[{"name":"lane 1, A to B","from":"A","plan_s":18.83,"path":[[0,4,2],[0,3,2],[0,3,3],[0,3,4],[0,3,5],[0,3,6],[0,3,7],[0,3,8],[0,3,9],[0,3,10],[0,3,11],[0,2,12],[0,2,13],[0,2,14],[0,2,15],[0,2,16],[0,3,17],[0,3,18],[0,3,19],[0,3,20],[0,3,21],[0,3,22],[0,3,23],[0,3,24],[0,2,25],[0,2,26],[0,2,27],[0,2,28],[0,2,29],[0,2,30],[0,2,31],[0,2,32],[0,2,33],[0,2,34],[0,2,35],[0,2,36],[0,1,37]]},{"name":"lane 2, A to B","from":"A","plan_s":23.36,"path":[[0,5,2],[0,6,2],[0,6,3],[0,6,4],[0,6,5],[0,7,6],[0,8,7],[0,8,8],[0,8,9],[0,8,10],[0,8,11],[0,7,12],[0,6,12],[0,5,12],[0,5,13],[0,5,14],[0,6,15],[0,6,16],[0,6,17],[0,6,18],[0,6,19],[0,6,20],[0,6,21],[0,6,22],[0,6,23],[0,6,24],[0,7,25],[0,8,26],[0,8,27],[0,8,28],[0,8,29],[0,8,30],[0,8,31],[0,8,32],[0,7,32],[0,7,33],[0,7,34],[0,7,35],[0,6,36],[0,5,36],[0,4,37],[0,3,38],[0,2,38],[0,1,38]]},{"name":"lane 3, A to B","from":"A","plan_s":26.45,"path":[[0,5,2],[0,6,1],[0,7,1],[0,7,2],[0,8,2],[0,9,2],[0,10,2],[0,10,3],[0,10,4],[0,10,5],[0,10,6],[0,10,7],[0,10,8],[0,11,8],[0,11,9],[0,11,10],[0,11,11],[0,11,12],[0,11,13],[0,12,14],[0,12,15],[0,12,16],[0,12,17],[0,12,18],[0,12,19],[0,12,20],[0,12,21],[0,12,22],[0,11,23],[0,11,24],[0,11,25],[0,10,26],[0,9,26],[0,8,26],[0,7,26],[0,6,26],[0,6,27],[0,5,27],[0,4,27],[0,4,28],[0,4,29],[0,4,30],[0,4,31],[0,5,31],[0,5,32],[0,4,33],[0,3,33],[0,3,34],[0,2,35],[0,1,36],[0,1,37]]},{"name":"A to meet point","from":"A","plan_s":9.41,"path":[[0,4,2],[0,3,2],[0,3,3],[0,3,4],[0,3,5],[0,3,6],[0,3,7],[0,3,8],[0,3,9],[0,3,10],[0,3,11],[0,2,12],[0,2,13],[0,2,14],[0,2,15],[0,2,16],[0,3,17],[0,3,18],[0,3,19]]},{"name":"B to meet point","from":"B","plan_s":9.41,"path":[[0,1,37],[0,1,36],[0,1,35],[0,1,34],[0,2,33],[0,2,32],[0,2,31],[0,2,30],[0,2,29],[0,2,28],[0,2,27],[0,2,26],[0,2,25],[0,2,24],[0,2,23],[0,3,22],[0,3,21],[0,3,20],[0,3,19]]},{"name":"A up the ladder at row 7, col 5 (1-story roof)","from":"A","plan_s":3.99,"path":[[0,5,2],[0,6,2],[0,6,3],[0,6,4],[0,6,5],[0,7,5],[1,7,4]]},{"name":"B up the ladder at row 8, col 35 (1-story roof)","from":"B","plan_s":5.41,"path":[[0,1,37],[0,2,37],[0,3,37],[0,4,37],[0,5,37],[0,6,37],[0,7,36],[0,8,35],[1,8,34]]},{"name":"A up the stairs at row 10, col 20 (1-story roof)","from":"A","plan_s":12.22,"path":[[0,5,2],[0,6,2],[0,6,3],[0,6,4],[0,6,5],[0,7,6],[0,8,7],[0,8,8],[0,8,9],[0,8,10],[0,8,11],[0,8,12],[0,9,13],[0,10,13],[0,10,14],[0,10,15],[0,10,16],[0,10,17],[0,10,18],[0,10,19],[0,11,19],[0,11,20],[0,10,20],[1,9,20]]}],"cistern":[{"name":"lane 1, A to B","from":"A","plan_s":18.74,"path":[[0,38,2],[0,38,3],[0,38,4],[0,38,5],[0,38,6],[0,38,7],[0,38,8],[0,37,9],[0,36,10],[0,36,11],[0,36,12],[0,36,13],[0,36,14],[0,36,15],[0,36,16],[0,36,17],[0,35,18],[0,35,19],[0,35,20],[0,35,21],[0,35,22],[0,35,23],[0,35,24],[0,35,25],[0,35,26],[0,35,27],[0,35,28],[0,36,29],[0,36,30],[0,36,31],[0,36,32],[0,36,33],[0,36,34],[0,36,35],[0,37,36],[0,38,37]]},{"name":"lane 2, A to B","from":"A","plan_s":24.99,"path":[[0,38,1],[0,37,1],[0,36,2],[0,36,3],[0,36,4],[0,35,5],[0,35,6],[0,34,6],[0,33,6],[0,32,6],[0,32,7],[0,32,8],[0,32,9],[0,32,10],[0,32,11],[0,32,12],[0,33,13],[0,33,14],[0,33,15],[0,33,16],[0,33,17],[0,33,18],[0,33,19],[0,32,20],[0,32,21],[0,32,22],[0,33,23],[0,33,24],[0,33,25],[0,32,26],[0,31,27],[0,30,28],[0,30,29],[0,30,30],[0,31,31],[0,31,32],[0,31,33],[0,31,34],[0,31,35],[0,32,35],[0,33,36],[0,34,36],[0,35,37],[0,36,38],[0,37,38],[0,38,38]]},{"name":"lane 3, A to B","from":"A","plan_s":28.16,"path":[[0,38,1],[0,37,1],[0,36,1],[0,35,1],[0,34,1],[0,33,1],[0,32,2],[0,31,3],[0,31,4],[0,31,5],[0,30,5],[0,30,6],[0,30,7],[0,30,8],[0,29,8],[0,28,8],[0,28,9],[0,28,10],[0,28,11],[0,28,12],[0,28,13],[0,28,14],[0,28,15],[0,27,16],[0,26,17],[0,26,18],[0,26,19],[0,26,20],[0,26,21],[0,26,22],[0,26,23],[0,26,24],[0,26,25],[0,26,26],[0,26,27],[0,26,28],[0,27,29],[0,27,30],[0,27,31],[0,27,32],[0,27,33],[0,27,34],[0,27,35],[0,28,36],[0,29,37],[0,30,38],[0,31,38],[0,32,38],[0,33,38],[0,34,38],[0,35,38],[0,36,38],[0,37,38],[0,38,38]]},{"name":"A to meet point","from":"A","plan_s":9.12,"path":[[0,38,2],[0,38,3],[0,38,4],[0,38,5],[0,38,6],[0,38,7],[0,38,8],[0,37,9],[0,36,10],[0,36,11],[0,36,12],[0,36,13],[0,36,14],[0,36,15],[0,36,16],[0,36,17],[0,35,18],[0,35,19]]},{"name":"B to meet point","from":"B","plan_s":9.62,"path":[[0,38,37],[0,38,36],[0,38,35],[0,37,34],[0,36,33],[0,36,32],[0,36,31],[0,36,30],[0,36,29],[0,36,28],[0,36,27],[0,36,26],[0,35,25],[0,35,24],[0,35,23],[0,35,22],[0,35,21],[0,35,20],[0,35,19]]},{"name":"B up the ladder at row 31, col 32 (1-story roof)","from":"B","plan_s":6.91,"path":[[0,38,37],[0,37,37],[0,36,37],[0,35,37],[0,34,37],[0,33,37],[0,32,36],[0,31,35],[0,31,34],[0,31,33],[0,31,32],[1,30,32]]},{"name":"A up the stairs at row 34, col 11 (1-story roof)","from":"A","plan_s":7.22,"path":[[0,38,2],[0,38,3],[0,38,4],[0,38,5],[0,38,6],[0,38,7],[0,38,8],[0,37,9],[0,36,10],[0,36,11],[0,35,12],[0,34,12],[0,34,11],[1,34,10]]}],"courtyard":[{"name":"lane 1, A to B","from":"A","plan_s":18.33,"path":[[0,3,12],[0,4,12],[0,5,12],[0,6,12],[0,7,12],[0,8,12],[0,9,13],[0,10,13],[0,11,13],[0,12,13],[0,13,13],[0,14,13],[0,15,13],[0,16,13],[0,17,13],[0,18,13],[0,19,12],[0,20,12],[0,21,12],[0,22,12],[0,23,12],[0,24,12],[0,25,12],[0,26,12],[0,27,12],[0,28,12],[0,29,12],[0,30,13],[0,31,13],[0,32,13],[0,33,13],[0,34,13],[0,35,13],[0,36,12],[0,37,12],[0,38,12]]},{"name":"lane 2, A to B","from":"A","plan_s":22.54,"path":[[0,3,11],[0,4,10],[0,5,10],[0,6,10],[0,7,10],[0,8,10],[0,8,9],[0,8,8],[0,9,8],[0,10,8],[0,11,8],[0,11,9],[0,12,9],[0,13,9],[0,14,10],[0,15,10],[0,16,10],[0,17,10],[0,17,9],[0,18,9],[0,19,9],[0,20,9],[0,21,9],[0,22,9],[0,22,10],[0,23,10],[0,24,10],[0,25,10],[0,26,10],[0,27,10],[0,28,9],[0,28,8],[0,29,8],[0,30,8],[0,31,8],[0,32,8],[0,33,8],[0,34,8],[0,35,8],[0,35,9],[0,36,10],[0,36,11],[0,37,12],[0,38,12]]},{"name":"lane 3, A to B","from":"A","plan_s":29.24,"path":[[0,3,11],[0,3,10],[0,3,9],[0,3,8],[0,3,7],[0,3,6],[0,3,5],[0,3,4],[0,3,3],[0,3,2],[0,4,2],[0,5,2],[0,6,2],[0,7,2],[0,8,2],[0,9,2],[0,10,2],[0,11,2],[0,12,2],[0,13,2],[0,14,2],[0,15,1],[0,16,1],[0,17,1],[0,18,1],[0,19,1],[0,20,1],[0,21,2],[0,22,2],[0,23,2],[0,24,2],[0,25,2],[0,26,3],[0,27,4],[0,28,5],[0,29,5],[0,30,5],[0,31,5],[0,32,5],[0,32,6],[0,33,6],[0,34,6],[0,35,6],[0,36,6],[0,37,6],[0,38,6],[0,38,7],[0,38,8],[0,38,9],[0,38,10],[0,37,10],[0,36,10],[0,35,11],[0,35,12],[0,36,12],[0,37,12],[0,38,12]]},{"name":"A to meet point","from":"A","plan_s":8.91,"path":[[0,3,12],[0,4,12],[0,5,12],[0,6,12],[0,7,12],[0,8,12],[0,9,13],[0,10,13],[0,11,13],[0,12,13],[0,13,13],[0,14,13],[0,15,13],[0,16,13],[0,17,13],[0,18,13],[0,19,12],[0,20,12]]},{"name":"B to meet point","from":"B","plan_s":9.41,"path":[[0,38,12],[0,37,12],[0,36,12],[0,35,12],[0,34,12],[0,33,12],[0,32,13],[0,31,13],[0,30,13],[0,29,13],[0,28,12],[0,27,12],[0,26,12],[0,25,12],[0,24,12],[0,23,12],[0,22,12],[0,21,12],[0,20,12]]},{"name":"A up the ladder at row 7, col 5 (1-story roof)","from":"A","plan_s":6.49,"path":[[0,3,11],[0,3,10],[0,3,9],[0,3,8],[0,3,7],[0,3,6],[0,3,5],[0,4,5],[0,5,5],[0,6,5],[0,7,5],[1,7,4]]},{"name":"B up the stairs at row 34, col 11 (1-story roof)","from":"B","plan_s":3.1,"path":[[0,38,12],[0,37,12],[0,36,12],[0,35,12],[0,34,12],[0,34,11],[1,34,10]]}],"dyeworks":[{"name":"lane 1, A to B","from":"A","plan_s":19.04,"path":[[0,2,28],[0,3,27],[0,4,27],[0,5,27],[0,6,27],[0,6,26],[0,7,26],[0,8,26],[0,9,27],[0,10,27],[0,11,27],[0,12,27],[0,13,27],[0,14,27],[0,15,27],[0,16,27],[0,17,27],[0,18,27],[0,19,27],[0,20,27],[0,21,27],[0,22,26],[0,23,26],[0,24,26],[0,25,26],[0,26,26],[0,27,26],[0,28,26],[0,29,27],[0,30,27],[0,31,27],[0,32,27],[0,33,27],[0,34,27],[0,35,27],[0,36,27],[0,37,28]]},{"name":"lane 2, A to B","from":"A","plan_s":23.45,"path":[[0,2,29],[0,2,30],[0,2,31],[0,2,32],[0,3,32],[0,4,32],[0,5,32],[0,6,32],[0,7,32],[0,8,32],[0,9,32],[0,10,32],[0,10,33],[0,11,33],[0,12,33],[0,12,34],[0,13,35],[0,14,36],[0,15,36],[0,16,36],[0,17,36],[0,18,37],[0,19,37],[0,20,37],[0,21,37],[0,22,37],[0,23,37],[0,24,37],[0,25,37],[0,26,36],[0,27,36],[0,28,36],[0,29,36],[0,30,36],[0,31,36],[0,32,36],[0,33,35],[0,33,34],[0,34,34],[0,35,33],[0,35,32],[0,36,31],[0,36,30],[0,37,30],[0,37,29]]},{"name":"lane 3, A to B","from":"A","plan_s":27.04,"path":[[0,2,28],[0,1,27],[0,1,26],[0,2,25],[0,3,25],[0,4,25],[0,5,25],[0,6,25],[0,7,25],[0,8,25],[0,8,26],[0,8,27],[0,8,28],[0,8,29],[0,8,30],[0,9,30],[0,10,30],[0,11,30],[0,12,30],[0,13,30],[0,14,30],[0,15,30],[0,16,30],[0,17,31],[0,17,32],[0,18,32],[0,19,32],[0,20,32],[0,21,32],[0,22,32],[0,23,32],[0,24,32],[0,25,32],[0,26,32],[0,27,31],[0,27,30],[0,27,29],[0,27,28],[0,27,27],[0,27,26],[0,28,25],[0,29,25],[0,30,25],[0,31,25],[0,32,25],[0,33,25],[0,34,25],[0,35,25],[0,36,25],[0,37,25],[0,37,26],[0,37,27],[0,37,28]]},{"name":"A to meet point","from":"A","plan_s":9.41,"path":[[0,2,28],[0,3,27],[0,4,27],[0,5,27],[0,6,27],[0,6,26],[0,7,26],[0,8,26],[0,9,26],[0,10,26],[0,11,26],[0,12,25],[0,13,25],[0,14,25],[0,15,25],[0,16,25],[0,17,25],[0,18,25],[0,19,25]]},{"name":"B to meet point","from":"B","plan_s":9.62,"path":[[0,37,28],[0,36,28],[0,35,28],[0,34,27],[0,33,27],[0,32,27],[0,31,27],[0,30,27],[0,29,27],[0,28,27],[0,27,27],[0,26,27],[0,25,27],[0,24,26],[0,23,26],[0,22,26],[0,21,26],[0,20,26],[0,19,25]]},{"name":"A up the ladder at row 8, col 35 (1-story roof)","from":"A","plan_s":7.49,"path":[[0,2,29],[0,2,30],[0,2,31],[0,2,32],[0,3,32],[0,4,32],[0,5,32],[0,6,32],[0,7,32],[0,7,33],[0,7,34],[0,7,35],[0,8,35],[1,8,34]]},{"name":"B up the ladder at row 31, col 32 (1-story roof)","from":"B","plan_s":7.61,"path":[[0,37,28],[0,36,28],[0,35,28],[0,34,27],[0,33,27],[0,32,27],[0,31,27],[0,30,28],[0,30,29],[0,30,30],[0,31,31],[0,31,32],[1,30,32]]}],"market":[{"name":"lane 1, A to B","from":"A","plan_s":19.16,"path":[[0,21,2],[0,21,3],[0,22,4],[0,22,5],[0,22,6],[0,22,7],[0,22,8],[0,22,9],[0,22,10],[0,22,11],[0,22,12],[0,22,13],[0,21,14],[0,21,15],[0,21,16],[0,21,17],[0,21,18],[0,21,19],[0,22,20],[0,22,21],[0,23,21],[0,24,22],[0,24,23],[0,25,24],[0,25,25],[0,25,26],[0,25,27],[0,26,28],[0,27,29],[0,27,30],[0,27,31],[0,27,32],[0,27,33],[0,27,34],[0,27,35],[0,26,36]]},{"name":"lane 2, A to B","from":"A","plan_s":26.99,"path":[[0,20,2],[0,19,2],[0,18,2],[0,17,1],[0,16,1],[0,15,1],[0,14,2],[0,14,3],[0,13,4],[0,13,5],[0,13,6],[0,13,7],[0,13,8],[0,13,9],[0,13,10],[0,13,11],[0,13,12],[0,13,13],[0,13,14],[0,13,15],[0,13,16],[0,13,17],[0,13,18],[0,12,19],[0,12,20],[0,12,21],[0,12,22],[0,13,23],[0,13,24],[0,14,25],[0,14,26],[0,15,27],[0,16,28],[0,17,29],[0,18,29],[0,18,30],[0,18,31],[0,19,31],[0,20,31],[0,21,31],[0,22,32],[0,22,33],[0,23,34],[0,24,34],[0,24,35],[0,24,36],[0,24,37],[0,25,38],[0,26,38],[0,26,37]]},{"name":"lane 3, A to B","from":"A","plan_s":29.33,"path":[[0,21,2],[0,22,2],[0,23,2],[0,24,2],[0,24,3],[0,24,4],[0,24,5],[0,24,6],[0,24,7],[0,24,8],[0,24,9],[0,24,10],[0,24,11],[0,24,12],[0,24,13],[0,24,14],[0,23,14],[0,22,14],[0,21,14],[0,20,14],[0,19,14],[0,18,15],[0,18,16],[0,18,17],[0,18,18],[0,17,18],[0,17,19],[0,17,20],[0,17,21],[0,17,22],[0,17,23],[0,17,24],[0,16,25],[0,16,26],[0,16,27],[0,15,28],[0,14,29],[0,14,30],[0,15,30],[0,15,31],[0,15,32],[0,15,33],[0,16,33],[0,17,33],[0,18,33],[0,19,33],[0,20,33],[0,21,33],[0,22,33],[0,22,32],[0,23,32],[0,24,32],[0,25,32],[0,25,33],[0,26,33],[0,26,34],[0,26,35],[0,26,36]]},{"name":"A to meet point","from":"A","plan_s":9.62,"path":[[0,21,2],[0,21,3],[0,22,4],[0,22,5],[0,22,6],[0,22,7],[0,22,8],[0,22,9],[0,22,10],[0,22,11],[0,22,12],[0,22,13],[0,21,14],[0,21,15],[0,21,16],[0,21,17],[0,21,18],[0,21,19],[0,22,20]]},{"name":"B to meet point","from":"B","plan_s":9.54,"path":[[0,26,36],[0,26,35],[0,26,34],[0,26,33],[0,26,32],[0,27,31],[0,27,30],[0,27,29],[0,26,28],[0,26,27],[0,26,26],[0,26,25],[0,25,24],[0,24,23],[0,24,22],[0,23,21],[0,22,21],[0,22,20]]},{"name":"A up the stairs at row 15, col 16 (1-story roof)","from":"A","plan_s":11.43,"path":[[0,21,2],[0,21,3],[0,22,4],[0,22,5],[0,22,6],[0,22,7],[0,22,8],[0,22,9],[0,22,10],[0,22,11],[0,21,12],[0,20,12],[0,19,12],[0,18,12],[0,17,13],[0,16,14],[0,16,15],[0,16,16],[0,16,17],[0,15,17],[0,15,16],[1,15,15]]}]}}}]=]) :: any
 ]==] },
+	{ path = { "ServerStorage", "DesertFps", "Rounds", "Arena" }, class = "ModuleScript", source = [=[
+--!strict
+-- The part of town a round is fought in. Server only.
+-- An arena is a band of the town plan (plan/town.py ARENAS, carried in PlanData): a rectangle of cells, the
+-- cells each side spawns on, and the street cells just outside it where a way out is closed. Closing one
+-- stands an unseen wall along every side that does not lie on the town wall, and a see-through curtain
+-- where a street crosses that line (RoundConfig.Barrier).
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Config = require(ReplicatedStorage:WaitForChild("DesertFps").Rounds.RoundConfig)
+local DesertFps = script.Parent.Parent
+local PlanData = require(DesertFps.Plan.PlanData)
+local TownBuilder = require(DesertFps.Town.TownBuilder)
+
+local Arena = {}
+
+export type Site = {
+	key: string,
+	title: string,
+	-- Where each side stands, on the street, looking into the arena: one for each spawn cell of the plan.
+	spots: { A: { CFrame }, B: { CFrame } },
+	-- Where someone with no body watches from, and a part in the middle to load the town round.
+	view: CFrame,
+	focus: BasePart,
+}
+
+type Plan = { name: string, rect: { number }, spawn_a: { { number } }, spawn_b: { { number } }, barriers: { { number } } }
+
+local folder: Folder? = nil
+local closed: Site? = nil
+
+local function plan(key: string): Plan
+	local found = PlanData.towns.town.arenas[key]
+	assert(found, `the town plan has no arena "{key}"`)
+	return found
+end
+
+-- The middle of a plan cell, at street level.
+local function cellMiddle(row: number, column: number): Vector3
+	local cell = PlanData.cell_studs
+	return (TownBuilder.cellCorner(row, column) * CFrame.new(cell / 2, 0, cell / 2)).Position
+end
+
+local function wall(name: string, size: Vector3, at: CFrame, parent: Instance): Part
+	local part = Instance.new("Part")
+	part.Name = name
+	part.Anchored = true
+	part.Size = size
+	part.CFrame = at
+	part.CanQuery = false
+	part.CanTouch = false
+	part.CastShadow = false
+	part.Transparency = 1
+	part.Parent = parent
+	return part
+end
+
+-- The sides of a rectangle of cells that do not lie on the town wall, each as the row or the column of
+-- cells just outside it.
+local function openSides(rect: { number }, size: number): { { row: number?, column: number? } }
+	local sides = {}
+	if rect[1] > 0 then
+		table.insert(sides, { row = rect[1] - 1 })
+	end
+	if rect[3] < size - 1 then
+		table.insert(sides, { row = rect[3] + 1 })
+	end
+	if rect[2] > 0 then
+		table.insert(sides, { column = rect[2] - 1 })
+	end
+	if rect[4] < size - 1 then
+		table.insert(sides, { column = rect[4] + 1 })
+	end
+	return sides
+end
+
+-- Opens the town again: nothing is closed.
+function Arena.open()
+	if folder then
+		folder:ClearAllChildren()
+	end
+	closed = nil
+end
+
+-- Closes the arena of that name for a round, in place of any that is closed now. Call it with the town
+-- whole: which way a side faces at its spawn is found by looking.
+function Arena.close(key: string): Site
+	if closed and closed.key == key then
+		return closed
+	end
+	Arena.open()
+	local into = folder
+	if not into then
+		into = Instance.new("Folder")
+		into.Name = Config.Barrier.Folder
+		into.Parent = workspace
+		folder = into
+	end
+	assert(into)
+
+	local arena = plan(key)
+	local rect = arena.rect
+	local cell = PlanData.cell_studs
+	local size = #PlanData.towns.town.grid
+	local how = Config.Barrier
+	local turned = TownBuilder.cellCorner(0, 0).Rotation
+
+	-- The corners of the rectangle, and its middle.
+	local lo = TownBuilder.cellCorner(rect[1], rect[2]).Position
+	local hi = TownBuilder.cellCorner(rect[3] + 1, rect[4] + 1).Position
+	local middle = (lo + hi) / 2
+
+	for _, side in openSides(rect, size) do
+		-- The line between the arena and the cells outside it, and which way is out.
+		local outside = side.row or side.column :: number
+		local inward = if side.row then outside < rect[1] else outside < rect[2]
+		local line = if inward then outside + 1 else outside
+		local out = if inward then -1 else 1
+		local span = if side.row then hi.X - lo.X else hi.Z - lo.Z
+		local onLine = TownBuilder.cellCorner(if side.row then line else 0, if side.column then line else 0).Position
+		local function across(from: number, to: number, height: number, thick: number, name: string): Part
+			-- A slab from `from` to `to` studs along the side, standing on the street just outside the line.
+			local long = to - from
+			local at = if side.row
+				then Vector3.new(lo.X + from + long / 2, lo.Y + height / 2, onLine.Z + out * thick / 2)
+				else Vector3.new(onLine.X + out * thick / 2, lo.Y + height / 2, lo.Z + from + long / 2)
+			local shape = if side.row then Vector3.new(long, height, thick) else Vector3.new(thick, height, long)
+			return wall(name, shape, turned + at, into)
+		end
+		across(0, span, how.Height, how.Thickness, "Wall")
+
+		-- A curtain over each run of street cells the plan closes on this side.
+		local first = if side.row then rect[2] else rect[1]
+		local last = if side.row then rect[4] else rect[3]
+		local shut: { [number]: boolean } = {}
+		for _, at in arena.barriers do
+			if side.row and at[1] == outside then
+				shut[at[2]] = true
+			elseif side.column and at[2] == outside then
+				shut[at[1]] = true
+			end
+		end
+		local from: number? = nil
+		for index = first, last + 1 do
+			if shut[index] and not from then
+				from = index
+			elseif not shut[index] and from then
+				local curtain = across((from - first) * cell, (index - first) * cell, how.Curtain.Height, how.Curtain.Thickness, "Curtain")
+				curtain.CanCollide = false
+				curtain.Material = Enum.Material.SmoothPlastic
+				curtain.Color = how.Curtain.Color
+				curtain.Transparency = how.Curtain.Transparency
+				from = nil
+			end
+		end
+	end
+
+	-- How far along `way` a point stays inside the rectangle.
+	local function within(from: Vector3, way: Vector3): number
+		local far = math.huge
+		for _, axis in { "X", "Z" } do
+			local step = (way :: any)[axis]
+			if step > 1e-6 then
+				far = math.min(far, ((hi :: any)[axis] - (from :: any)[axis]) / step)
+			elseif step < -1e-6 then
+				far = math.min(far, ((lo :: any)[axis] - (from :: any)[axis]) / step)
+			end
+		end
+		return far
+	end
+	-- A spot faces the way it can see furthest (RoundConfig.Facing); of ways as good, the one nearest the
+	-- middle of the arena.
+	local facing = Config.Facing
+	local function spots(cells: { { number } }): { CFrame }
+		local found = {}
+		for _, at in cells do
+			local stand = cellMiddle(at[1], at[2])
+			local eye = stand + Vector3.new(0, facing.Eye, 0)
+			local inward = Vector3.new(middle.X - stand.X, 0, middle.Z - stand.Z).Unit
+			local best, bestSeen = inward, -1
+			for index = 1, facing.Ways do
+				local angle = index / facing.Ways * 2 * math.pi
+				local way = Vector3.new(math.cos(angle), 0, math.sin(angle))
+				local reach = math.min(facing.Far, within(stand, way))
+				local hit = workspace:Raycast(eye, way * reach)
+				local seen = (if hit then hit.Distance else reach) + way:Dot(inward) -- at most a stud for facing inward
+				if seen > bestSeen then
+					best, bestSeen = way, seen
+				end
+			end
+			table.insert(found, CFrame.lookAlong(stand, best))
+		end
+		return found
+	end
+	-- The bench looks along the arena's shorter side, down on its middle.
+	local wide, deep = hi.X - lo.X, hi.Z - lo.Z
+	local back = math.min(wide, deep) * Config.Bench.Back
+	local from = middle + Vector3.new(if deep < wide then 0 else back, Config.Bench.Height, if deep < wide then back else 0)
+	local focus = wall("Focus", Vector3.one, CFrame.new(middle), into)
+	focus.CanCollide = false
+
+	local site: Site = {
+		key = key,
+		title = arena.name,
+		spots = { A = spots(arena.spawn_a), B = spots(arena.spawn_b) },
+		view = CFrame.lookAt(from, middle),
+		focus = focus,
+	}
+	closed = site
+	return site
+end
+
+return Arena
+]=] },
+	{ path = { "ServerStorage", "DesertFps", "Rounds", "Rounds" }, class = "ModuleScript", source = [=[
+--!strict
+-- The duel. Server only: it decides who fights, where, when a round starts and who won it.
+--
+-- With too few players to fight, everyone practises: they stand at the practice spawn among the target
+-- dummies, come back a moment after dying, and what they break stands up again by itself (DevConfig).
+-- With enough, the first in line are drawn into two sides and play a match: rounds until one side has won
+-- RoundConfig.WinRounds of them. A round:
+--   ready   the arena is closed, the town is whole again, both sides stand at their spawns with full health,
+--           armor, rounds and utility, and cannot move, shoot or throw
+--   fight   until one side is down, or the time is up
+--   over    the result shows; then the next round, the sides at the other ends
+-- After the last round ("done") the result of the match shows, and the two go to the back of the line.
+-- Anyone else waits on the bench with no body, watching the arena from above.
+--
+-- Clients read all of it from attributes on ReplicatedStorage.DesertFps.Round (Client/RoundClient):
+--   Phase "practice" | "ready" | "fight" | "over" | "done", Until (server time the phase ends, 0 if it has no
+--   end), Round, ScoreA, ScoreB, Arena (its name), Winner ("A", "B" or "" for nobody) and Reason (a key of
+--   RoundConfig.Words.Reasons) of the last round or match, View (where the bench watches from).
+-- A player's side is their own attribute "Team" ("A" or "B"), nil on the bench and in practice.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+local Config = require(Shared.Rounds.RoundConfig)
+local CombatConfig = require(Shared.Combat.CombatConfig)
+local DesertFps = script.Parent.Parent
+local Arena = require(script.Parent.Arena)
+local Combat = require(DesertFps.Combat.Combat)
+local Dummies = require(DesertFps.Combat.Dummies)
+local Structure = require(DesertFps.Destruction.Structure)
+local UtilityService = require(DesertFps.Utility.UtilityService)
+local WeaponService = require(DesertFps.Weapons.WeaponService)
+
+local Rounds = {}
+
+-- What practice is like (DevConfig).
+export type Practice = { Dummies: { Dummies.Spot }?, RebuildSeconds: number?, TestHooks: boolean? }
+
+type Team = { key: string, players: { Player }, score: number }
+type Match = {
+	teams: { Team },
+	round: number,
+	site: Arena.Site?,
+	swapped: boolean, -- side A stands at B's end this round
+	ends: number, -- when the fight is over if nobody has won it (os.clock)
+	called: boolean, -- called off (a test): it ends at once with no winner
+}
+
+-- How often the state of a round is looked at.
+local TICK = 0.1
+-- Seconds a body may take to arrive before a round goes on without it.
+local ARRIVE = 15
+-- Studs a body stands above the street while it is held there for the countdown.
+local HOVER = 0.1
+
+local practice: Practice = {}
+local state: Configuration
+local phase = "practice"
+local line: { Player } = {} -- everyone, in the order they will be drawn for a match
+local match: Match? = nil
+local roundsPlayed = 0 -- over every match: where the duel has got to in RoundConfig.Arenas
+local held: { [Model]: true } = {} -- bodies held still for the countdown
+local arriving: { [Player]: true } = {} -- players whose new body is on its way
+
+local function set(name: string, seconds: number?)
+	phase = name
+	state:SetAttribute("Until", if seconds then workspace:GetServerTimeNow() + seconds else 0)
+	state:SetAttribute("Phase", name)
+end
+
+local function living(player: Player): (Model?, Humanoid?)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if character and humanoid and humanoid.Health > 0 and character:IsDescendantOf(workspace) then
+		return character, humanoid
+	end
+	return nil, nil
+end
+
+-- Gives the player a body. With `at`, a new one stands there (a spot on the street) and is held still until
+-- release(). Without, they get one at the practice spawn unless they have a living one already. Returns
+-- whether they have a body now.
+local function stand(player: Player, at: CFrame?): boolean
+	-- One body at a time: a second call waits for the first body to arrive.
+	while arriving[player] do
+		task.wait()
+	end
+	if player.Parent ~= Players then
+		return false
+	elseif not at and living(player) then
+		return true
+	end
+	arriving[player] = true
+	player.ReplicationFocus = nil
+	local loaded = pcall(player.LoadCharacter, player)
+	arriving[player] = nil
+	local character = player.Character
+	if not (loaded and character) then
+		return false
+	end
+	if at then
+		local humanoid = character:WaitForChild("Humanoid", ARRIVE)
+		local root = character:WaitForChild("HumanoidRootPart", ARRIVE)
+		if not (humanoid and humanoid:IsA("Humanoid") and root and root:IsA("BasePart")) then
+			return false
+		end
+		root.Anchored = true
+		held[character] = true
+		character:PivotTo(at * CFrame.new(0, humanoid.HipHeight + root.Size.Y / 2 + HOVER, 0))
+	end
+	return true
+end
+
+local function release()
+	for character in held do
+		local root = character:FindFirstChild("HumanoidRootPart")
+		if root and root:IsA("BasePart") then
+			root.Anchored = false
+		end
+	end
+	table.clear(held)
+end
+
+-- Takes the player's body away: they watch the arena from above until they are drawn.
+local function bench(player: Player, site: Arena.Site?)
+	local character = player.Character
+	if character then
+		character:Destroy()
+		player.Character = nil
+	end
+	player.ReplicationFocus = if site then site.focus else nil
+end
+
+local function teamOf(player: Player): Team?
+	if match then
+		for _, team in match.teams do
+			if table.find(team.players, player) then
+				return team
+			end
+		end
+	end
+	return nil
+end
+
+local function enough(): boolean
+	return #line >= 2 * Config.TeamSize
+end
+
+-- How many of a side are alive, and the health and armor they have left between them.
+local function strength(team: Team): (number, number, number)
+	local alive, health, armor = 0, 0, 0
+	for _, player in team.players do
+		local character, humanoid = living(player)
+		if character and humanoid then
+			alive += 1
+			health += humanoid.Health
+			armor += (character:GetAttribute("Armor") :: number?) or 0
+		end
+	end
+	return alive, health, armor
+end
+
+-- Whether the match cannot go on as it is: a side has left, or it was called off.
+local function broken(m: Match): boolean
+	return m.called or #m.teams[1].players == 0 or #m.teams[2].players == 0
+end
+
+-- The side that has nobody left in the game, if one has: the other wins the match.
+local function gone(m: Match): Team?
+	for _, team in m.teams do
+		if #team.players == 0 then
+			return team
+		end
+	end
+	return nil
+end
+
+local function other(m: Match, team: Team): Team
+	return if m.teams[1] == team then m.teams[2] else m.teams[1]
+end
+
+-- Waits that long, or until `stop` says so. Returns whether it waited the whole time.
+local function pause(seconds: number, stop: (() -> boolean)?): boolean
+	local ends = os.clock() + seconds
+	while os.clock() < ends do
+		if stop and stop() then
+			return false
+		end
+		task.wait(TICK)
+	end
+	return true
+end
+
+-- The arena the duel is in after that many rounds.
+local function arenaAfter(played: number): string
+	local arenas = Config.Arenas
+	return arenas[(played // Config.RoundsEach) % #arenas + 1]
+end
+
+-- One round. Returns the side that won it (nil for nobody) and why.
+local function round(m: Match): (Team?, string)
+	WeaponService.setSafe(true)
+	Structure.restore()
+	UtilityService.clear()
+	local site = Arena.close(arenaAfter(roundsPlayed))
+	m.site = site
+	m.round += 1
+	m.swapped = ((m.round - 1) // Config.SwapEvery) % 2 == 1
+	roundsPlayed += 1
+	state:SetAttribute("View", site.view)
+	for _, player in line do
+		if not teamOf(player) then
+			bench(player, site)
+		end
+	end
+
+	-- Everyone to their end, at once; the countdown starts when they are all there.
+	local coming = 0
+	for _, team in m.teams do
+		local spots = if (team.key == "A") ~= m.swapped then site.spots.A else site.spots.B
+		for index, player in team.players do
+			coming += 1
+			task.spawn(function()
+				stand(player, spots[(index - 1) % #spots + 1])
+				coming -= 1
+			end)
+		end
+	end
+	pause(ARRIVE, function()
+		return coming == 0
+	end)
+
+	state:SetAttribute("Round", m.round)
+	state:SetAttribute("Arena", site.title)
+	set("ready", Config.Ready)
+	pause(Config.Ready, function()
+		return broken(m)
+	end)
+	release()
+	WeaponService.setSafe(false)
+
+	m.ends = os.clock() + Config.Fight
+	set("fight", Config.Fight)
+	while true do
+		local left = gone(m)
+		if left then
+			return other(m, left), "left"
+		elseif m.called then
+			return nil, "draw"
+		end
+		local a, b = m.teams[1], m.teams[2]
+		local aliveA, healthA, armorA = strength(a)
+		local aliveB, healthB, armorB = strength(b)
+		if aliveA == 0 or aliveB == 0 then
+			return if aliveA > 0 then a elseif aliveB > 0 then b else nil, if aliveA + aliveB > 0 then "kill" else "draw"
+		end
+		if os.clock() >= m.ends then
+			if healthA ~= healthB then
+				return if healthA > healthB then a else b, "time"
+			elseif armorA ~= armorB then
+				return if armorA > armorB then a else b, "time"
+			end
+			return nil, "draw"
+		end
+		task.wait(TICK)
+	end
+end
+
+-- A match between two sides, to its end.
+local function play(teams: { Team })
+	local m: Match = { teams = teams, round = 0, site = nil, swapped = false, ends = 0, called = false }
+	match = m
+	Structure.setRebuild(nil)
+	Dummies.stop()
+	for _, team in teams do
+		for _, player in team.players do
+			player:SetAttribute("Team", team.key)
+		end
+	end
+	state:SetAttribute("ScoreA", 0)
+	state:SetAttribute("ScoreB", 0)
+	state:SetAttribute("Winner", "")
+	state:SetAttribute("Reason", "")
+
+	local won: Team? = nil
+	while not (won or m.called) do
+		local winner, reason = round(m)
+		if winner then
+			winner.score += 1
+			state:SetAttribute("Score" .. winner.key, winner.score)
+		end
+		state:SetAttribute("Winner", if winner then winner.key else "")
+		state:SetAttribute("Reason", reason)
+		local left = gone(m)
+		if left then
+			won = other(m, left)
+		elseif winner and winner.score >= Config.WinRounds then
+			won = winner
+		elseif not m.called then
+			set("over", Config.After)
+			pause(Config.After, function()
+				return broken(m)
+			end)
+			left = gone(m)
+			if left then
+				won = other(m, left)
+				state:SetAttribute("Reason", "left")
+			end
+		end
+	end
+	if won then
+		state:SetAttribute("Winner", won.key)
+		set("done", Config.MatchAfter)
+		pause(Config.MatchAfter)
+	end
+
+	-- The two leave the arena and go to the back of the line; the town is opened and put right for whoever
+	-- is next.
+	release()
+	WeaponService.setSafe(false)
+	for _, team in teams do
+		for _, player in team.players do
+			player:SetAttribute("Team", nil)
+			bench(player, nil)
+			local at = table.find(line, player)
+			if at then
+				table.remove(line, at)
+				table.insert(line, player)
+			end
+		end
+	end
+	match = nil
+	Arena.open()
+	Structure.restore()
+	UtilityService.clear()
+end
+
+-- Practice, until there are enough players to fight.
+local function train()
+	Structure.setRebuild(practice.RebuildSeconds)
+	if practice.Dummies then
+		Dummies.start(practice.Dummies)
+	end
+	state:SetAttribute("Round", 0)
+	set("practice")
+	for _, player in line do
+		task.spawn(stand, player)
+	end
+	while not enough() do
+		task.wait(TICK)
+	end
+	Dummies.stop()
+end
+
+local function run()
+	while true do
+		if enough() then
+			local teams: { Team } = { { key = "A", players = {}, score = 0 }, { key = "B", players = {}, score = 0 } }
+			for index = 1, 2 * Config.TeamSize do
+				table.insert(teams[(index - 1) % 2 + 1].players, line[index])
+			end
+			play(teams)
+		else
+			train()
+		end
+	end
+end
+
+local function onPlayer(player: Player)
+	table.insert(line, player)
+	player.CharacterAdded:Connect(function(character)
+		local humanoid = character:WaitForChild("Humanoid", ARRIVE)
+		if not (humanoid and humanoid:IsA("Humanoid")) then
+			return
+		end
+		humanoid.Died:Once(function()
+			-- In practice the dead come back by themselves. In a match the next round stands them up.
+			task.wait(CombatConfig.RespawnSeconds)
+			if phase == "practice" and player.Character == character then
+				stand(player)
+			end
+		end)
+	end)
+	if phase == "practice" then
+		task.spawn(stand, player)
+	else
+		bench(player, match and match.site)
+	end
+end
+
+local function onLeft(player: Player)
+	arriving[player] = nil
+	local at = table.find(line, player)
+	if at then
+		table.remove(line, at)
+	end
+	local team = teamOf(player)
+	if team then
+		table.remove(team.players, table.find(team.players, player) :: number)
+	end
+end
+
+-- A hook for test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevRound:Invoke(what, ...)
+--   "state"                  what the duel is doing now
+--   "hurt", player, amount   takes that much off the player, as a shot to the body would
+--   "clock", seconds         the fight under way ends in that many seconds if nobody wins it first
+--   "score", a, b            sets the rounds each side has won
+--   "arenas", { names }, each   fights in those arenas from the next round on, `each` rounds in one
+--   "restart"                calls the match under way off; a new one starts from nothing, in the first arena
+local function testHook()
+	local hook = Instance.new("BindableFunction")
+	hook.Name = "DevRound"
+	hook.OnInvoke = function(what: string, first: any, second: any): any
+		local m = match
+		if what == "state" then
+			local teams = {}
+			if m then
+				for _, team in m.teams do
+					local names = {}
+					for _, player in team.players do
+						table.insert(names, player.Name)
+					end
+					teams[team.key] = { players = names, score = team.score }
+				end
+			end
+			local waiting = {}
+			for _, player in line do
+				table.insert(waiting, player.Name)
+			end
+			return {
+				phase = phase,
+				round = if m then m.round else 0,
+				arena = if m and m.site then m.site.key else nil,
+				swapped = if m then m.swapped else false,
+				left = if m then m.ends - os.clock() else 0,
+				teams = teams,
+				line = waiting,
+			}
+		elseif what == "hurt" then
+			local character = (first :: Player).Character
+			if character then
+				return Combat.damage(character, second, { weapon = "rifle", zone = "body", from = character:GetPivot().Position })
+			end
+		elseif what == "clock" and m and phase == "fight" then
+			m.ends = os.clock() + first
+			state:SetAttribute("Until", workspace:GetServerTimeNow() + first)
+		elseif what == "score" and m then
+			m.teams[1].score, m.teams[2].score = first, second
+			state:SetAttribute("ScoreA", first)
+			state:SetAttribute("ScoreB", second)
+		elseif what == "arenas" then
+			Config.Arenas = first
+			Config.RoundsEach = second or Config.RoundsEach
+		elseif what == "restart" and m then
+			m.called = true
+			roundsPlayed = 0
+		end
+		return nil
+	end
+	hook.Parent = DesertFps
+end
+
+function Rounds.start(how: Practice)
+	practice = how
+	-- Bodies are given here, not by Roblox: a round decides when and where.
+	Players.CharacterAutoLoads = false
+
+	state = Instance.new("Configuration")
+	state.Name = "Round"
+	for name, value in { Phase = "practice", Until = 0, Round = 0, ScoreA = 0, ScoreB = 0, Arena = "", Winner = "", Reason = "", View = CFrame.identity } :: { [string]: any } do
+		state:SetAttribute(name, value)
+	end
+	state.Parent = Shared
+
+	Players.PlayerAdded:Connect(onPlayer)
+	for _, player in Players:GetPlayers() do
+		onPlayer(player)
+	end
+	Players.PlayerRemoving:Connect(onLeft)
+	if how.TestHooks then
+		testHook()
+	end
+	task.spawn(run)
+end
+
+return Rounds
+]=] },
 	{ path = { "ServerStorage", "DesertFps", "Town", "TownBuilder" }, class = "ModuleScript", source = [=[
 --!strict
 -- Builds the compact town from its recipes. Studio, in edit mode.
@@ -7702,6 +8784,17 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 	end
 end
 
+-- Takes away every dart that is stuck in the town.
+function UtilityService.clear()
+	local out: { [Device]: true } = {}
+	for _, device in devices do
+		out[device] = true
+	end
+	for device in out do
+		remove(device)
+	end
+end
+
 -- A full set of charges, at every spawn.
 local function stock(player: Player)
 	local mine = {}
@@ -7823,6 +8916,8 @@ local fitted: { [Player]: { [string]: Attachments.Chosen } } = {}
 local weaponModels: Folder, attachmentModels: Folder
 
 local remotes: { [string]: RemoteEvent } = {}
+-- While this is on nobody's weapon fires and nobody throws anything (Rounds: the countdown before a round).
+local safe = false
 
 local function isFinite(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
@@ -8036,6 +9131,10 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 	local weapon, slot = weaponOf(gunner)
 	local gun = weapon.Kind == "gun"
 	local now = os.clock()
+	if safe then
+		tell(player, gunner) -- the client took a round off its count
+		return
+	end
 	if now < gunner.readyAt or gunner.reloadEnds then
 		return
 	end
@@ -8278,11 +9377,12 @@ local function viewArms(parent: Instance)
 end
 
 -- The player's hands do something else for `seconds` (throw a dart): the weapon in hand cannot be used for
--- that long, and then has to be drawn again. A reload under way is lost. False if the player holds nothing.
+-- that long, and then has to be drawn again. A reload under way is lost. False if the player holds nothing,
+-- or weapons are on safe.
 function WeaponService.lower(player: Player, seconds: number): boolean
 	local gunner = gunners[player]
 	local _, humanoid = humanoidOf(player)
-	if not (gunner and humanoid) then
+	if not (gunner and humanoid) or safe then
 		return false
 	end
 	gunner.aiming = false
@@ -8291,6 +9391,11 @@ function WeaponService.lower(player: Player, seconds: number): boolean
 	gunner.readyAt = math.max(gunner.readyAt, drawn)
 	pace(gunner, humanoid)
 	return true
+end
+
+-- Puts every weapon on safe, or takes them off it.
+function WeaponService.setSafe(on: boolean)
+	safe = on
 end
 
 function WeaponService.start()
@@ -8396,6 +9501,7 @@ local Effects = require(Shared.Client:WaitForChild("Effects"))
 local Footsteps = require(Shared.Client:WaitForChild("Footsteps"))
 local SoundConfig = require(Shared:WaitForChild("Sound"):WaitForChild("SoundConfig"))
 local UtilityClient = require(Shared.Client:WaitForChild("UtilityClient"))
+local RoundClient = require(Shared.Client:WaitForChild("RoundClient"))
 local AnimationPlayer = require(Shared.Client:WaitForChild("AnimationPlayer"))
 local remotes = Shared:WaitForChild("Remotes")
 
@@ -8434,6 +9540,7 @@ local viewmodel = Viewmodel.new(
 )
 local hud = Hud.new(player:WaitForChild("PlayerGui"), camera)
 hud:addKey("Attachments", "B")
+RoundClient.start(hud, camera)
 local menu: any = nil -- the loadout, made further down
 local animator: any = nil -- the animations of the body the player has now, which everyone else sees
 -- What a body does with each weapon, to fetch when the body is made.
@@ -8653,7 +9760,7 @@ local function slash(character: Model)
 end
 
 local function pullTrigger(now: number, character: Model, humanoid: Humanoid, root: BasePart)
-	if not ready() or reloadFrom or now - lastShot < weapon.FireInterval then
+	if not ready() or reloadFrom or now - lastShot < weapon.FireInterval or RoundClient.safe() then
 		return
 	end
 	-- Held down, the next shot is due one interval after the last was due, not after the frame that fired it:
@@ -8838,7 +9945,7 @@ UtilityClient.start({
 	hud = hud,
 	effects = effects,
 	free = function(): boolean
-		return current ~= nil and body() ~= nil and not lowered and not menu.shown
+		return current ~= nil and body() ~= nil and not lowered and not menu.shown and not RoundClient.safe()
 	end,
 	lower = function(seconds: number, released: () -> ())
 		lowered = true

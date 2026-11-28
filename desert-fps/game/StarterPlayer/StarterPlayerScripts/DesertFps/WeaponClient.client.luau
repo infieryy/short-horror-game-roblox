@@ -27,6 +27,7 @@ local Effects = require(Shared.Client:WaitForChild("Effects"))
 local Footsteps = require(Shared.Client:WaitForChild("Footsteps"))
 local SoundConfig = require(Shared:WaitForChild("Sound"):WaitForChild("SoundConfig"))
 local UtilityClient = require(Shared.Client:WaitForChild("UtilityClient"))
+local RoundClient = require(Shared.Client:WaitForChild("RoundClient"))
 local AnimationPlayer = require(Shared.Client:WaitForChild("AnimationPlayer"))
 local remotes = Shared:WaitForChild("Remotes")
 
@@ -65,6 +66,7 @@ local viewmodel = Viewmodel.new(
 )
 local hud = Hud.new(player:WaitForChild("PlayerGui"), camera)
 hud:addKey("Attachments", "B")
+RoundClient.start(hud, camera)
 local menu: any = nil -- the loadout, made further down
 local animator: any = nil -- the animations of the body the player has now, which everyone else sees
 -- What a body does with each weapon, to fetch when the body is made.
@@ -284,7 +286,7 @@ local function slash(character: Model)
 end
 
 local function pullTrigger(now: number, character: Model, humanoid: Humanoid, root: BasePart)
-	if not ready() or reloadFrom or now - lastShot < weapon.FireInterval then
+	if not ready() or reloadFrom or now - lastShot < weapon.FireInterval or RoundClient.safe() then
 		return
 	end
 	-- Held down, the next shot is due one interval after the last was due, not after the frame that fired it:
@@ -469,7 +471,7 @@ UtilityClient.start({
 	hud = hud,
 	effects = effects,
 	free = function(): boolean
-		return current ~= nil and body() ~= nil and not lowered and not menu.shown
+		return current ~= nil and body() ~= nil and not lowered and not menu.shown and not RoundClient.safe()
 	end,
 	lower = function(seconds: number, released: () -> ())
 		lowered = true

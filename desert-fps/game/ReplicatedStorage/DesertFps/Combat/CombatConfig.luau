@@ -35,6 +35,6 @@ return {
 	-- Walking (Shift): this share of the weapon's run speed.
 	WalkFactor = 0.55,
 
-	-- Seconds from dying to standing at the spawn again, while there are no rounds.
+	-- Seconds from dying to standing at the spawn again, in practice. (In a match the next round does it.)
 	RespawnSeconds = 3,
 }

@@ -45,6 +45,13 @@ return {
 	-- Kills listed top right: how many, and how long each stays.
 	FeedLines = 5,
 	FeedTime = 6,
+	-- The duel, top middle: the player's rounds, the clock, the other side's rounds, and a line under them.
+	-- Top is pixels from the top edge, Gap between a score and the clock, Clock the width kept for the clock
+	-- (so the scores do not shift as it counts).
+	Duel = { Top = 34, Gap = 30, Clock = 120 },
+	-- A round's banner ("ROUND 3", "ROUND WON"): its type size, and how far above the middle of the screen
+	-- its foot is. A smaller line can stand under it.
+	Banner = { Size = 84, Above = 110 },
 	-- A word under the crosshair when something happens to the player ("SPOTTED") or for them ("2 REVEALED"):
 	-- how far under, and how long it stays.
 	Notice = { Below = 78, Time = 1.4 },

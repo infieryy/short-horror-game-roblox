@@ -1,13 +1,16 @@
 --!strict
--- Switches for testing while the game has no rounds, teams or loadouts. Set them all to nil for the real game.
+-- What practice is like: the game while there are too few players for a duel (Rounds/Rounds), which is
+-- also how it is tested alone in Studio. A match uses none of it but TestHooks.
 return {
-	-- Every player spawns on this SpawnLocation (a path under Workspace) if it exists.
+	-- A player in practice spawns on this SpawnLocation (a path under Workspace) if it exists.
 	SpawnPath = { "Buildings", "Spawn" } :: { string }?,
-	-- Seconds after a breakable piece is completely destroyed before it is stood up again.
+	-- Seconds after a breakable piece is completely destroyed before it is stood up again. (In a match what is
+	-- broken stays broken until the round is over.)
 	RebuildSeconds = 30 :: number?,
 	-- Lets a test script reach the running game: ServerStorage.DesertFps.DevDamage:Invoke(part, amount) does
-	-- to `part` what a shot of that strength would. (Studio's command bar gets its own copies of the modules,
-	-- so a test cannot call Breakable itself and have the running game notice.)
+	-- to `part` what a shot of that strength would, and DevRound drives a duel (Rounds/Rounds). (Studio's
+	-- command bar gets its own copies of the modules, so a test cannot call Breakable itself and have the
+	-- running game notice.) Set it to nil for the real game.
 	TestHooks = true :: boolean?,
 	-- Target dummies to shoot at: the plan cell each stands in, its armor (CombatConfig.Armor), and how many
 	-- studs it paces from side to side, if it does. The cells are clear of stalls and goods: south of the dev

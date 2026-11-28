@@ -54,6 +54,8 @@ local fitted: { [Player]: { [string]: Attachments.Chosen } } = {}
 local weaponModels: Folder, attachmentModels: Folder
 
 local remotes: { [string]: RemoteEvent } = {}
+-- While this is on nobody's weapon fires and nobody throws anything (Rounds: the countdown before a round).
+local safe = false
 
 local function isFinite(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
@@ -267,6 +269,10 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 	local weapon, slot = weaponOf(gunner)
 	local gun = weapon.Kind == "gun"
 	local now = os.clock()
+	if safe then
+		tell(player, gunner) -- the client took a round off its count
+		return
+	end
 	if now < gunner.readyAt or gunner.reloadEnds then
 		return
 	end
@@ -509,11 +515,12 @@ local function viewArms(parent: Instance)
 end
 
 -- The player's hands do something else for `seconds` (throw a dart): the weapon in hand cannot be used for
--- that long, and then has to be drawn again. A reload under way is lost. False if the player holds nothing.
+-- that long, and then has to be drawn again. A reload under way is lost. False if the player holds nothing,
+-- or weapons are on safe.
 function WeaponService.lower(player: Player, seconds: number): boolean
 	local gunner = gunners[player]
 	local _, humanoid = humanoidOf(player)
-	if not (gunner and humanoid) then
+	if not (gunner and humanoid) or safe then
 		return false
 	end
 	gunner.aiming = false
@@ -522,6 +529,11 @@ function WeaponService.lower(player: Player, seconds: number): boolean
 	gunner.readyAt = math.max(gunner.readyAt, drawn)
 	pace(gunner, humanoid)
 	return true
+end
+
+-- Puts every weapon on safe, or takes them off it.
+function WeaponService.setSafe(on: boolean)
+	safe = on
 end
 
 function WeaponService.start()

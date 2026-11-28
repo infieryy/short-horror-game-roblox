@@ -1,5 +1,6 @@
 --!strict
--- Target dummies to shoot at while there are no opponents (DevConfig.Dummies).
+-- Target dummies to shoot at while there is nobody to fight (DevConfig.Dummies): Rounds stands them for
+-- practice and sends them away for a match.
 -- A dummy is a plain character that the server owns. It can be hurt like a player, and stands up again a
 -- moment after it dies. One that paces walks from side to side, to test shots at a moving target.
 
@@ -20,6 +21,10 @@ local COLOR = Color3.fromRGB(170, 160, 190)
 -- Seconds a dead dummy lies before it is cleared away.
 local LIE = 2
 
+local folder: Folder? = nil
+-- Moves on each time the dummies are stood or sent away: one that was to stand up again then does not.
+local turn = 0
+
 local function pace(humanoid: Humanoid, middle: Vector3, reach: number)
 	local side = 1
 	while humanoid.Health > 0 and humanoid.Parent do
@@ -29,12 +34,19 @@ local function pace(humanoid: Humanoid, middle: Vector3, reach: number)
 	end
 end
 
-local function stand(spot: Spot, folder: Instance)
+local function stand(spot: Spot, into: Instance, mine: number)
+	if mine ~= turn then
+		return
+	end
 	local looks = Instance.new("HumanoidDescription")
 	for _, part in { "Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg" } do
 		(looks :: any)[part .. "Color"] = COLOR
 	end
 	local model = Players:CreateHumanoidModelFromDescription(looks, Enum.HumanoidRigType.R15)
+	if mine ~= turn then
+		model:Destroy() -- sent away while it was being made
+		return
+	end
 	local humanoid = model:FindFirstChildOfClass("Humanoid") :: Humanoid
 	model.Name = "Dummy"
 	humanoid.DisplayName = if spot.Armor == "none" then "Dummy (no armor)" else `Dummy ({spot.Armor} armor)`
@@ -43,7 +55,7 @@ local function stand(spot: Spot, folder: Instance)
 	-- Middle of the plan cell, standing on the street.
 	local at = TownBuilder.cellCorner(spot.Row, spot.Column) * CFrame.new(4, humanoid.HipHeight + 1.5, 4)
 	model:PivotTo(at)
-	model.Parent = folder
+	model.Parent = into
 	local root = model:FindFirstChild("HumanoidRootPart")
 	if root and root:IsA("BasePart") then
 		root:SetNetworkOwner(nil)
@@ -52,19 +64,33 @@ local function stand(spot: Spot, folder: Instance)
 
 	humanoid.Died:Once(function()
 		task.delay(LIE, model.Destroy, model)
-		task.delay(CombatConfig.RespawnSeconds, stand, spot, folder)
+		task.delay(CombatConfig.RespawnSeconds, stand, spot, into, mine)
 	end)
 	if spot.Pace then
 		task.spawn(pace, humanoid, at.Position, spot.Pace)
 	end
 end
 
+-- Sends every dummy away.
+function Dummies.stop()
+	turn += 1
+	if folder then
+		folder:ClearAllChildren()
+	end
+end
+
+-- Stands a dummy at each of `spots`, in place of any that stand now.
 function Dummies.start(spots: { Spot })
-	local folder = Instance.new("Folder")
-	folder.Name = FOLDER
-	folder.Parent = workspace
+	Dummies.stop()
+	local into = folder
+	if not into then
+		into = Instance.new("Folder")
+		into.Name = FOLDER
+		into.Parent = workspace
+		folder = into
+	end
 	for _, spot in spots do
-		task.spawn(stand, spot, folder)
+		task.spawn(stand, spot, into :: Folder, turn)
 	end
 end
 

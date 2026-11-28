@@ -11,7 +11,7 @@ local DestructionConfig = require(DesertFps.Destruction.DestructionConfig)
 local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local Combat = require(DesertFps.Combat.Combat)
-local Dummies = require(DesertFps.Combat.Dummies)
+local Rounds = require(DesertFps.Rounds.Rounds)
 local TownConfig = require(DesertFps.Town.TownConfig)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
 local UtilityService = require(DesertFps.Utility.UtilityService)
@@ -19,9 +19,6 @@ local UtilityService = require(DesertFps.Utility.UtilityService)
 Combat.start()
 WeaponService.start()
 UtilityService.start()
-if DevConfig.Dummies then
-	Dummies.start(DevConfig.Dummies)
-end
 
 -- Buildings come down when what holds them up is destroyed.
 Structure.start(DevConfig.RebuildSeconds)
@@ -101,17 +98,23 @@ for _, player in Players:GetPlayers() do
 	onPlayer(player)
 end
 
--- Testing aid: stand a piece up again some time after it is completely destroyed.
+-- In practice a piece stands up again some time after it is completely destroyed (DevConfig.RebuildSeconds).
+-- In a match it stays down until the round is over, and Rounds stands the whole town up at once.
 local function rebuild(model: Instance)
-	local seconds = DevConfig.RebuildSeconds
-	if not (seconds and model:IsA("Model")) then
+	if not model:IsA("Model") then
 		return
 	end
 	local piece, origin, parent = model:GetAttribute("Piece") :: string, model.WorldPivot, model.Parent
 	local tint = model:GetAttribute("Tint") :: Color3?
 	model.Destroying:Once(function()
+		local seconds = Structure.rebuilds()
+		if not seconds then
+			return
+		end
 		task.delay(seconds, function()
-			if parent and parent:IsDescendantOf(workspace) then
+			-- Not if a match began meanwhile, nor if the piece has been stood up already.
+			local stood = not Structure.rebuilds() or Structure.stands(piece, origin.Position)
+			if not stood and parent and parent:IsDescendantOf(workspace) then
 				Breakable.place(piece, origin, parent, tint)
 			end
 		end)
@@ -121,3 +124,6 @@ CollectionService:GetInstanceAddedSignal(Breakable.Tag):Connect(rebuild)
 for _, model in CollectionService:GetTagged(Breakable.Tag) do
 	rebuild(model)
 end
+
+-- Last, once every player is given the practice spawn above: the duel, which gives out the bodies.
+Rounds.start(DevConfig)

@@ -1,6 +1,7 @@
 --!strict
 -- What the player reads off the screen: health and armor, the weapon in hand and its rounds, the crosshair,
--- being hit, and who killed whom. It only shows what it is told. A hit of the player's own is not marked
+-- being hit, who killed whom, and the duel (the score, the clock, a round's banner). It only shows what it
+-- is told. A hit of the player's own is not marked
 -- here: as in Valorant, the burst on the body (Client/Effects) and the sound say it.
 
 local TweenService = game:GetService("TweenService")
@@ -278,6 +279,40 @@ function Hud.new(playerGui: Instance, camera: Camera)
 	self.noticeAt = 0
 	self.utilityLines = {} :: { [number]: TextLabel }
 
+	-- Top middle: the duel. The player's rounds, the clock, the other side's rounds; a line under them.
+	local duel = Instance.new("Frame")
+	duel.BackgroundTransparency = 1
+	duel.AnchorPoint = Vector2.new(0.5, 0)
+	duel.Position = UDim2.new(0.5, 0, 0, Config.Duel.Top)
+	duel.Size = UDim2.fromOffset(0, Config.Big)
+	duel.Parent = gui
+	local function score(colour: Color3, side: number): TextLabel
+		local number = label(duel, Config.Big, Config.Font, if side < 0 then Enum.TextXAlignment.Right else Enum.TextXAlignment.Left)
+		number.TextColor3 = colour
+		number.AnchorPoint = Vector2.new(if side < 0 then 1 else 0, 1)
+		number.Position = UDim2.new(0, side * (Config.Duel.Clock / 2 + Config.Duel.Gap), 1, 0)
+		return number
+	end
+	self.duelMine = score(Config.Accent, -1)
+	self.duelTheirs = score(Config.Harm, 1)
+	self.duelClock = label(duel, Config.Medium, Config.Font, Enum.TextXAlignment.Center)
+	self.duelClock.AnchorPoint = Vector2.new(0.5, 1)
+	self.duelClock.Position = UDim2.new(0, 0, 1, -8)
+	self.duelLine = label(duel, Config.Small, Config.CaptionFont, Enum.TextXAlignment.Center)
+	self.duelLine.AnchorPoint = Vector2.new(0.5, 0)
+	self.duelLine.Position = UDim2.new(0, 0, 1, 4)
+	self.duelLine.TextTransparency = Config.Dim
+
+	-- Above the crosshair: a round's banner, and a smaller line under it.
+	self.bannerTitle = label(gui, Config.Banner.Size, Config.Font, Enum.TextXAlignment.Center)
+	self.bannerTitle.AnchorPoint = Vector2.new(0.5, 1)
+	self.bannerTitle.Position = UDim2.new(0.5, 0, 0.5, -Config.Banner.Above)
+	self.bannerTitle.Visible = false
+	self.bannerLine = label(gui, Config.Medium, Config.CaptionFont, Enum.TextXAlignment.Center)
+	self.bannerLine.AnchorPoint = Vector2.new(0.5, 0)
+	self.bannerLine.Position = UDim2.new(0.5, 0, 0.5, -Config.Banner.Above + 4)
+	self.bannerLine.Visible = false
+
 	-- Top right: who killed whom.
 	self.feed = block(gui, Vector2.new(1, 0), UDim2.new(1, -Config.Edge, 0, Config.Edge), Enum.FillDirection.Vertical, 6)
 	local feedLayout = self.feed:FindFirstChildOfClass("UIListLayout") :: UIListLayout
@@ -384,6 +419,30 @@ function Hud.notice(self: any, text: string, colour: Color3)
 			self.noticeLine.Visible = false
 		end
 	end)
+end
+
+-- The duel: the rounds the player's side has won and the other's (nil for no numbers: practice), and the
+-- line under them.
+function Hud.setDuel(self: any, mine: number?, theirs: number?, line: string)
+	self.duelMine.Text = if mine then tostring(mine) else ""
+	self.duelTheirs.Text = if theirs then tostring(theirs) else ""
+	self.duelLine.Text = line
+end
+
+-- The clock between the scores, as it should read ("1:07"), or "" for none.
+function Hud.setClock(self: any, text: string)
+	self.duelClock.Text = text
+end
+
+-- A round's banner, with a smaller line under it if there is one. No title takes it down.
+function Hud.setBanner(self: any, title: string?, line: string?, colour: Color3?)
+	self.bannerTitle.Visible = title ~= nil
+	self.bannerLine.Visible = title ~= nil and line ~= nil
+	if title then
+		self.bannerTitle.Text = title
+		self.bannerTitle.TextColor3 = colour or Config.Ink
+		self.bannerLine.Text = line or ""
+	end
 end
 
 -- A line under the weapons carried, naming a key and what it is for.

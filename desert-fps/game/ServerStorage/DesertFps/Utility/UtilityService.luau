@@ -233,6 +233,17 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 	end
 end
 
+-- Takes away every dart that is stuck in the town.
+function UtilityService.clear()
+	local out: { [Device]: true } = {}
+	for _, device in devices do
+		out[device] = true
+	end
+	for device in out do
+		remove(device)
+	end
+end
+
 -- A full set of charges, at every spawn.
 local function stock(player: Player)
 	local mine = {}

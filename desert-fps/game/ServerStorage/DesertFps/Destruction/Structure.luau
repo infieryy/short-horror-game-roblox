@@ -6,6 +6,7 @@
 -- on up the building. Breakable pieces crumble into their shards; loose pieces (lanterns, signs, banners,
 -- rugs) drop and lie as rubble. A shot knocks a loose piece down directly.
 -- The links are worked out once, from the boxes round the pieces as they stand (Config.Structure).
+-- Between two rounds everything is stood up again as it was built (Structure.restore).
 
 local CollectionService = game:GetService("CollectionService")
 local Debris = game:GetService("Debris")
@@ -25,6 +26,9 @@ type Entity = {
 	hi: Vector3,
 	instance: Instance, -- the Breakable model, lamp model or loose part standing there now
 	home: Instance, -- the folder it stands in
+	origin: CFrame, -- for a breakable piece: where it stands,
+	tint: Color3?, -- its house's shade,
+	health: number, -- and its health as built
 	breakable: boolean,
 	bearing: boolean, -- can hold other pieces up
 	span: boolean, -- a floor or roof slab
@@ -41,8 +45,13 @@ local random = Random.new()
 local byInstance: { [Instance]: Entity } = {}
 local bySlot: { [string]: Entity } = {}
 local roots: { Instance } = {}
+local all: { Entity } = {}
 -- Seconds until a destroyed piece is stood up again (a testing aid, DevConfig.RebuildSeconds); nil in a real round.
 local rebuildSeconds: number? = nil
+-- Moves on each time everything is stood up again: a collapse that was still running then is over.
+local era = 0
+-- Loose pieces that fell and lie as rubble.
+local fallen: { [Instance]: true } = {}
 
 local function startsWith(piece: string, names: { string }): boolean
 	for _, name in names do
@@ -109,6 +118,9 @@ local function newEntity(piece: string, instance: Instance, lo: Vector3, hi: Vec
 		hi = hi,
 		instance = instance,
 		home = instance.Parent :: Instance,
+		origin = if instance:IsA("Model") then instance.WorldPivot else CFrame.identity,
+		tint = instance:GetAttribute("Tint") :: Color3?,
+		health = (instance:GetAttribute("Health") :: number?) or 0,
 		breakable = breakable,
 		bearing = breakable and startsWith(piece, Rules.Bearing),
 		span = breakable and startsWith(piece, Rules.Spans),
@@ -253,6 +265,10 @@ local function drop(entity: Entity)
 		end
 	end
 	rubble.Parent = workspace
+	fallen[rubble] = true
+	rubble.Destroying:Once(function()
+		fallen[rubble] = nil
+	end)
 	for _, part in parts do
 		part.Anchored = false
 		TweenService:Create(part, fade, { Transparency = 1 }):Play()
@@ -307,7 +323,12 @@ local function settle(gone: Entity)
 		if firm[entity] == nil then
 			entity.down = true
 			local away = ((entity.lo + entity.hi) / 2 - from).Magnitude
-			task.delay(away / Rules.Speed, bringDown, entity)
+			local now = era
+			task.delay(away / Rules.Speed, function()
+				if era == now then
+					bringDown(entity)
+				end
+			end)
 		end
 	end
 end
@@ -443,7 +464,59 @@ function Structure.register(root: Instance, groundY: number): { pieces: number, 
 	end
 
 	table.insert(roots, root)
+	table.move(entities, 1, #entities, #all + 1, all)
 	return { pieces = #entities, links = links, unheld = unheld }
+end
+
+-- Stands everything up again as it was built: what came down, and what was only damaged. Rubble is cleared
+-- away. Returns how many pieces had to be stood up or mended.
+function Structure.restore(): number
+	era += 1
+	local count = 0
+	for _, entity in all do
+		if not entity.home:IsDescendantOf(workspace) then
+			continue
+		end
+		if entity.breakable then
+			local standing = entity.instance
+			local whole = standing.Parent ~= nil
+				and standing:GetAttribute("Health") == entity.health
+				and standing:GetAttribute("Cracks") == nil
+			if entity.down or not whole then
+				byInstance[standing] = nil
+				standing:Destroy() -- with its rubble, if it is lying about
+				local fresh = Breakable.place(entity.piece, entity.origin, entity.home, entity.tint)
+				entity.instance = fresh
+				byInstance[fresh] = entity
+				entity.down = false
+				count += 1
+			end
+		elseif entity.down then
+			entity.down = false
+			entity.back = 0
+			entity.instance.Parent = entity.home
+			count += 1
+		end
+	end
+	for rubble in fallen do
+		rubble:Destroy()
+	end
+	return count
+end
+
+-- Whether the piece of that name built at `at` is one of the structure's and stands now.
+function Structure.stands(piece: string, at: Vector3): boolean
+	local entity = bySlot[slot(piece, at)]
+	return entity ~= nil and not entity.down
+end
+
+-- Seconds until a destroyed piece is stood up again by itself, or nil if it stays down (a round).
+function Structure.rebuilds(): number?
+	return rebuildSeconds
+end
+
+function Structure.setRebuild(seconds: number?)
+	rebuildSeconds = seconds
 end
 
 -- Starts listening: pieces that crumble bring down what they held. Call once, before any register().

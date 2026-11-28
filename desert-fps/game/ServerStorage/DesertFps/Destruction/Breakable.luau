@@ -149,8 +149,8 @@ end
 
 -- Lets a shard go: it is thrown, tumbles, lies as rubble, fades and is removed `lifetime` seconds on.
 local function fall(part: BasePart, velocity: Vector3, lifetime: number)
-	if not part.Parent then
-		return
+	if not part:IsDescendantOf(workspace) then
+		return -- cleared away before it let go (Structure.restore)
 	end
 	part.Anchored = false
 	if RunService:IsRunning() then
