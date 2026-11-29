@@ -23,6 +23,7 @@ local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local KitModels = require(DesertFps.Assets.KitModels)
 local Combat = require(DesertFps.Combat.Combat)
+local Fights = require(DesertFps.Combat.Fights)
 local Hitboxes = require(DesertFps.Combat.Hitboxes)
 
 local WeaponService = {}
@@ -64,8 +65,8 @@ local fitted: { [Player]: { [string]: Attachments.Chosen } } = {}
 local weaponModels: Folder, attachmentModels: Folder
 
 local remotes: { [string]: RemoteEvent } = {}
--- While this is on nobody's weapon fires and nobody throws anything (Rounds: the countdown before a round).
-local safe = false
+-- Whoever is in here cannot fire a weapon or throw anything (Rounds: the countdown before their round).
+local safe: { [any]: boolean } = {}
 
 local function isFinite(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
@@ -303,7 +304,7 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 	local weapon, slot = weaponOf(gunner)
 	local gun = weapon.Kind == "gun"
 	local now = os.clock()
-	if safe then
+	if safe[player] then
 		tell(player, gunner) -- the client took a round off its count
 		return
 	end
@@ -569,7 +570,7 @@ end
 function WeaponService.lower(player: Player, seconds: number): boolean
 	local gunner = gunners[player]
 	local _, humanoid = humanoidOf(player)
-	if not (gunner and humanoid) or safe then
+	if not (gunner and humanoid) or safe[player] then
 		return false
 	end
 	gunner.aiming = false
@@ -648,9 +649,9 @@ function WeaponService.held(who: any): any
 	}
 end
 
--- Puts every weapon on safe, or takes them off it.
-function WeaponService.setSafe(on: boolean)
-	safe = on
+-- Puts someone's weapons on safe, or takes them off it.
+function WeaponService.setSafe(who: any, on: boolean)
+	safe[who] = if on then true else nil
 end
 
 function WeaponService.start()
@@ -698,13 +699,21 @@ function WeaponService.start()
 		local humanoid = victim:FindFirstChildOfClass("Humanoid")
 		-- What killed is a weapon's name, or the title of something else that kills (a frag).
 		local weapon = (WeaponConfig.Weapons :: any)[hit.weapon]
-		remotes.Killed:FireAllClients(
-			if hit.attacker then hit.attacker.DisplayName else "",
-			if dead then dead.DisplayName elseif humanoid then humanoid.DisplayName else victim.Name,
-			if weapon then weapon.Title else hit.weapon,
-			hit.zone == "head",
-			hit.through == true
-		)
+		-- Told to those whose match it happened in and those who watch it; outside any, to the lobby.
+		local fight = Fights.of(Fights.owner(victim))
+		if not fight then
+			fight = Fights.of(hit.attacker)
+		end
+		for _, told in Fights.audience(fight) do
+			remotes.Killed:FireClient(
+				told,
+				if hit.attacker then hit.attacker.DisplayName else "",
+				if dead then dead.DisplayName elseif humanoid then humanoid.DisplayName else victim.Name,
+				if weapon then weapon.Title else hit.weapon,
+				hit.zone == "head",
+				hit.through == true
+			)
+		end
 	end)
 
 	Players.PlayerAdded:Connect(onPlayer)
@@ -714,6 +723,7 @@ function WeaponService.start()
 	Players.PlayerRemoving:Connect(function(player)
 		gunners[player] = nil
 		fitted[player] = nil
+		safe[player] = nil
 	end)
 end
 

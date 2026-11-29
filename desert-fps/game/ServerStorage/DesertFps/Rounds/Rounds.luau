@@ -1,40 +1,36 @@
 --!strict
--- The duel. Server only: it decides who fights, where, when a round starts and who won it.
+-- A match. Server only: it decides when a round starts and who won it.
 --
--- With too few players to fight, everyone practises: they stand at the practice spawn among the target
--- dummies, come back a moment after dying, and what they break stands up again by itself (DevConfig).
--- With enough, the first in line are drawn into two sides and play a match: rounds until one side has won
--- RoundConfig.WinRounds of them. A round:
---   ready   the arena is closed, the town is whole again, both sides stand at their spawns with full health
---           and what they carry (Shop/Shop), and cannot move, shoot or throw. The shop is open. It lasts
---           RoundConfig.Ready, or until both have said they are done buying, and always ends on a
+-- The lobby (Lobby/Lobby) decides who fights whom and where, and calls Rounds.play with the two sides and
+-- an arena of the town. Several matches go on at once, each in an arena of its own; nothing here is shared
+-- between them. A match is rounds until one side has won RoundConfig.WinRounds of them. A round:
+--   ready   the arena is closed, that part of the town is whole again, both sides stand at their spawns with
+--           full health and what they carry (Shop/Shop), and cannot move, shoot or throw. The shop is open.
+--           It lasts RoundConfig.Ready, or until all have said they are done buying, and always ends on a
 --           countdown of RoundConfig.Go
 --   fight   until one side is down, or the time is up
 --   over    the result shows; then the next round, the sides at the other ends
--- After the last round ("done") the result of the match shows, and the two go to the back of the line.
--- Anyone else waits on the bench with no body, watching the arena from above.
--- Someone with nobody to fight can ask for a bot (the Duel remote: "bot", true): the match is the same, with
--- a bot (Bot/Bot) as side B, and goes on, match after match, until they ask to leave it or another player
--- can be fought. A bot stands where a player would in everything below.
+-- After the last round ("done") the result of the match shows, and Rounds.play returns it.
+-- A side can be a bot (Bot/Bot): it stands where a player would in everything below.
 --
--- Clients read all of it from attributes on ReplicatedStorage.DesertFps.Round (Client/RoundClient):
---   Phase "practice" | "ready" | "fight" | "over" | "done", Until (server time the phase ends, 0 if it has no
---   end), Round, ScoreA, ScoreB, Arena (its name), Winner ("A", "B" or "" for nobody) and Reason (a key of
---   RoundConfig.Words.Reasons) of the last round or match, View (where the bench watches from), Bot
---   (whether the match is against a bot).
--- A player's side is their own attribute "Team" ("A" or "B"), nil on the bench and in practice.
+-- Clients read a match from attributes on ReplicatedStorage.DesertFps.Matches.<id> (Client/RoundClient):
+--   Phase "starting" (before its first round) | "ready" | "fight" | "over" | "done", Until (server time the phase ends, 0 if it has no end), Round,
+--   ScoreA, ScoreB, Arena (its name), Winner ("A", "B" or "" for nobody) and Reason (a key of
+--   RoundConfig.Words.Reasons) of the last round or of the match, View (where it is watched from), Bot
+--   (whether a side is a bot), Mode (a key of LobbyConfig.Modes), NameA and NameB (who is on each side).
+-- A duelist carries the attributes "Match" (the id) and "Team" ("A" or "B") for as long as they are in one.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Shared = ReplicatedStorage:WaitForChild("DesertFps")
 local Config = require(Shared.Rounds.RoundConfig)
-local CombatConfig = require(Shared.Combat.CombatConfig)
 local DesertFps = script.Parent.Parent
 local Arena = require(script.Parent.Arena)
+local Bodies = require(script.Parent.Bodies)
 local Bot = require(DesertFps.Bot.Bot)
 local Combat = require(DesertFps.Combat.Combat)
-local Dummies = require(DesertFps.Combat.Dummies)
+local Fights = require(DesertFps.Combat.Fights)
 local Shop = require(DesertFps.Shop.Shop)
 local Structure = require(DesertFps.Destruction.Structure)
 local UtilityService = require(DesertFps.Utility.UtilityService)
@@ -42,130 +38,89 @@ local WeaponService = require(DesertFps.Weapons.WeaponService)
 
 local Rounds = {}
 
--- What practice is like (DevConfig).
-export type Practice = { Dummies: { Dummies.Spot }?, RebuildSeconds: number?, TestHooks: boolean? }
+-- Called when someone goes from a match that is not over (they left the game, or gave it up), while they
+-- are still listed in it.
+Rounds.Left = {} :: { (who: any, m: any) -> () }
 
-type Team = { key: string, players: { Player }, score: number }
-type Match = {
+export type Team = { key: string, players: { any }, score: number }
+export type Match = {
+	id: number,
+	mode: string,
+	arena: string,
 	teams: { Team },
+	-- Everyone who started it, on either side, whether or not they are still in it; the side of each; and
+	-- those who went before it was over.
+	started: { any },
+	sides: { [any]: string },
+	quit: { [any]: true },
+	state: Configuration,
+	phase: string,
 	round: number,
 	site: Arena.Site?,
 	swapped: boolean, -- side A stands at B's end this round
 	ends: number, -- when the fight is over if nobody has won it (os.clock)
-	called: boolean, -- called off (a test): it ends at once with no winner
-	-- For a match against a bot: whether it should still go on.
-	wanted: (() -> boolean)?,
+	called: boolean, -- called off: it ends at once with no winner
+	draws: number, -- rounds in a row that nobody won
+	held: { [Model]: true }, -- bodies held still for the countdown
+	-- What each of them did in it.
+	kills: { [any]: number },
+	deaths: { [any]: number },
+	wonRounds: { [any]: number },
+}
+-- What Rounds.play is told: the two sides, where, and what kind of match it is (a key of LobbyConfig.Modes).
+export type Spec = { a: { any }, b: { any }, arena: string, mode: string }
+-- How a match ended. `winner` is "A", "B" or nil; `reason` is "rounds" (played out), "left" (the other
+-- side went), "draw" (too many rounds nobody won) or "called" (called off).
+export type Result = {
+	match: Match,
+	winner: string?,
+	reason: string,
+	scores: { number },
+	rounds: number,
 }
 
 -- How often the state of a round is looked at.
 local TICK = 0.1
--- What two bots that fight each other are called (a test).
-local BOTS = "Bot"
--- Seconds a body may take to arrive before a round goes on without it.
+-- Seconds the bodies may take to arrive before a round goes on without them.
 local ARRIVE = 15
--- Studs a body stands above the street while it is held there for the countdown.
-local HOVER = 0.1
 
-local practice: Practice = {}
-local state: Configuration
-local phase = "practice"
-local line: { Player } = {} -- everyone, in the order they will be drawn for a match
-local match: Match? = nil
-local roundsPlayed = 0 -- over every match: where the duel has got to in RoundConfig.Arenas
-local held: { [Model]: true } = {} -- bodies held still for the countdown
-local arriving: { [Player]: true } = {} -- players whose new body is on its way
-local wantsBot: { [Player]: boolean } = {} -- players who asked to fight a bot
-local botsOnly = false -- a test: bots fight each other
+local folder: Folder
+local matches: { Match } = {}
+local byPlayer: { [any]: Match } = {}
+local nextId = 0
 
-local function set(name: string, seconds: number?)
-	phase = name
-	state:SetAttribute("Until", if seconds then workspace:GetServerTimeNow() + seconds else 0)
-	state:SetAttribute("Phase", name)
+local function set(m: Match, name: string, seconds: number?)
+	m.phase = name
+	m.state:SetAttribute("Until", if seconds then workspace:GetServerTimeNow() + seconds else 0)
+	m.state:SetAttribute("Phase", name)
 end
 
-local function living(player: Player): (Model?, Humanoid?)
-	local character = player.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if character and humanoid and humanoid.Health > 0 and character:IsDescendantOf(workspace) then
-		return character, humanoid
-	end
-	return nil, nil
-end
-
--- Gives the player a body. With `at`, a new one stands there (a spot on the street) and is held still until
--- release(). Without, they get one at the practice spawn unless they have a living one already. Returns
--- whether they have a body now.
-local function stand(player: Player, at: CFrame?): boolean
-	-- One body at a time: a second call waits for the first body to arrive.
-	while arriving[player] do
-		task.wait()
-	end
-	if player.Parent ~= Players then
-		return false
-	elseif not at and living(player) then
-		return true
-	end
-	arriving[player] = true
-	player.ReplicationFocus = nil
-	local loaded = pcall(player.LoadCharacter, player)
-	arriving[player] = nil
-	local character = player.Character
-	if not (loaded and character) then
-		return false
-	end
-	if at then
-		local humanoid = character:WaitForChild("Humanoid", ARRIVE)
-		local root = character:WaitForChild("HumanoidRootPart", ARRIVE)
-		if not (humanoid and humanoid:IsA("Humanoid") and root and root:IsA("BasePart")) then
-			return false
-		end
-		root.Anchored = true
-		held[character] = true
-		character:PivotTo(at * CFrame.new(0, humanoid.HipHeight + root.Size.Y / 2 + HOVER, 0))
-	end
-	return true
-end
-
-local function release()
-	for character in held do
-		local root = character:FindFirstChild("HumanoidRootPart")
-		if root and root:IsA("BasePart") then
-			root.Anchored = false
-		end
-	end
-	table.clear(held)
-end
-
--- Takes the player's body away: they watch the arena from above until they are drawn.
-local function bench(player: Player, site: Arena.Site?)
-	local character = player.Character
-	if character then
-		character:Destroy()
-		player.Character = nil
-	end
-	player.ReplicationFocus = if site then site.focus else nil
-end
-
-local function teamOf(player: Player): Team?
-	if match then
-		for _, team in match.teams do
-			if table.find(team.players, player) then
-				return team
-			end
+local function teamOf(m: Match, who: any): Team?
+	for _, team in m.teams do
+		if table.find(team.players, who) then
+			return team
 		end
 	end
 	return nil
 end
 
-local function enough(): boolean
-	return #line >= 2 * Config.TeamSize
+local function other(m: Match, team: Team): Team
+	return if m.teams[1] == team then m.teams[2] else m.teams[1]
+end
+
+local function duelists(m: Match): { any }
+	local all = {}
+	for _, team in m.teams do
+		table.move(team.players, 1, #team.players, #all + 1, all)
+	end
+	return all
 end
 
 -- How many of a side are alive, and the health and armor they have left between them.
 local function strength(team: Team): (number, number, number)
 	local alive, health, armor = 0, 0, 0
 	for _, player in team.players do
-		local character, humanoid = living(player)
+		local character, humanoid = Bodies.living(player)
 		if character and humanoid then
 			alive += 1
 			health += humanoid.Health
@@ -175,25 +130,7 @@ local function strength(team: Team): (number, number, number)
 	return alive, health, armor
 end
 
--- Whether the match cannot go on as it is: a side has left, or it was called off.
-local function broken(m: Match): boolean
-	if m.wanted and not m.wanted() then
-		m.called = true
-	end
-	return m.called or #m.teams[1].players == 0 or #m.teams[2].players == 0
-end
-
--- The first in line who has asked to fight a bot.
-local function botAsker(): Player?
-	for _, player in line do
-		if wantsBot[player] then
-			return player
-		end
-	end
-	return nil
-end
-
--- The side that has nobody left in the game, if one has: the other wins the match.
+-- The side that has nobody left in the match, if one has: the other wins it.
 local function gone(m: Match): Team?
 	for _, team in m.teams do
 		if #team.players == 0 then
@@ -203,8 +140,9 @@ local function gone(m: Match): Team?
 	return nil
 end
 
-local function other(m: Match, team: Team): Team
-	return if m.teams[1] == team then m.teams[2] else m.teams[1]
+-- Whether the match cannot go on as it is: a side has left, or it was called off.
+local function broken(m: Match): boolean
+	return m.called or gone(m) ~= nil
 end
 
 -- Waits that long, or until `stop` says so. Returns whether it waited the whole time.
@@ -219,28 +157,34 @@ local function pause(seconds: number, stop: (() -> boolean)?): boolean
 	return true
 end
 
--- The arena the duel is in after that many rounds.
-local function arenaAfter(played: number): string
-	local arenas = Config.Arenas
-	return arenas[(played // Config.RoundsEach) % #arenas + 1]
+local function release(m: Match)
+	for character in m.held do
+		Bodies.release(character)
+	end
+	table.clear(m.held)
+end
+
+local function names(team: Team): string
+	local all = {}
+	for _, player in team.players do
+		table.insert(all, player.DisplayName)
+	end
+	return table.concat(all, " & ")
 end
 
 -- One round. Returns the side that won it (nil for nobody) and why.
 local function round(m: Match): (Team?, string)
-	WeaponService.setSafe(true)
-	Structure.restore()
-	UtilityService.clear()
-	local site = Arena.close(arenaAfter(roundsPlayed))
+	local fighting = duelists(m)
+	for _, player in fighting do
+		WeaponService.setSafe(player, true)
+	end
+	Structure.restore(Arena.inside(m.arena))
+	UtilityService.clear(fighting)
+	local site = Arena.close(m.arena)
 	m.site = site
 	m.round += 1
 	m.swapped = ((m.round - 1) // Config.SwapEvery) % 2 == 1
-	roundsPlayed += 1
-	state:SetAttribute("View", site.view)
-	for _, player in line do
-		if not teamOf(player) then
-			bench(player, site)
-		end
-	end
+	m.state:SetAttribute("View", site.view)
 
 	-- Everyone to their end, at once; the countdown starts when they are all there.
 	local coming = 0
@@ -250,11 +194,15 @@ local function round(m: Match): (Team?, string)
 		for index, player in team.players do
 			if Bot.is(player) then
 				-- A bot is told the round: the ground, who it fights, where they start.
-				(player :: any):brief({ rect = site.rect, enemy = other(m, team).players[1], enemyHome = theirs[1].Position })
+				local enemies = other(m, team).players
+				player:brief({ rect = site.rect, enemy = enemies[1], enemies = enemies, enemyHome = theirs[1].Position, state = m.state })
 			end
 			coming += 1
 			task.spawn(function()
-				stand(player, spots[(index - 1) % #spots + 1])
+				local character = Bodies.stand(player, spots[(index - 1) % #spots + 1], true)
+				if character then
+					m.held[character] = true
+				end
 				coming -= 1
 			end)
 		end
@@ -263,32 +211,33 @@ local function round(m: Match): (Team?, string)
 		return coming == 0
 	end)
 
-	state:SetAttribute("Round", m.round)
-	state:SetAttribute("Arena", site.title)
-	set("ready", Config.Ready)
-	Shop.setOpen(true)
+	m.state:SetAttribute("Round", m.round)
+	set(m, "ready", Config.Ready)
+	Shop.setOpen(m, true)
 	local whole = pause(Config.Ready - Config.Go, function()
-		return broken(m) or Shop.ready()
+		return broken(m) or Shop.ready(m)
 	end)
 	if not whole then
-		-- Both are done buying: straight to the countdown.
-		state:SetAttribute("Until", workspace:GetServerTimeNow() + Config.Go)
+		-- All are done buying: straight to the countdown.
+		m.state:SetAttribute("Until", workspace:GetServerTimeNow() + Config.Go)
 	end
 	pause(Config.Go, function()
 		return broken(m)
 	end)
-	Shop.setOpen(false)
-	release()
-	WeaponService.setSafe(false)
+	Shop.setOpen(m, false)
+	release(m)
+	for _, player in fighting do
+		WeaponService.setSafe(player, false)
+	end
 
 	m.ends = os.clock() + Config.Fight
-	set("fight", Config.Fight)
+	set(m, "fight", Config.Fight)
 	while true do
 		local left = gone(m)
 		if left then
 			return other(m, left), "left"
-		elseif broken(m) then
-			return nil, "draw" -- called off, or a match against a bot that is no longer wanted
+		elseif m.called then
+			return nil, "draw"
 		end
 		local a, b = m.teams[1], m.teams[2]
 		local aliveA, healthA, armorA = strength(a)
@@ -308,34 +257,118 @@ local function round(m: Match): (Team?, string)
 	end
 end
 
--- A match between two sides, to its end. `wanted`, for a match against a bot: whether it should still go on.
-local function play(teams: { Team }, wanted: (() -> boolean)?)
-	local m: Match = { teams = teams, round = 0, site = nil, swapped = false, ends = 0, called = false, wanted = wanted }
-	match = m
-	state:SetAttribute("Bot", wanted ~= nil)
-	Structure.setRebuild(nil)
-	Dummies.stop()
+-- Takes someone out of their match: they have left the game, or given the match up. With nobody left on
+-- their side the other side wins it.
+function Rounds.leave(who: any)
+	local m = byPlayer[who]
+	if not m then
+		return
+	end
+	m.quit[who] = true
+	for _, heard in Rounds.Left do
+		heard(who, m)
+	end
+	byPlayer[who] = nil
+	local team = teamOf(m, who)
+	if team then
+		table.remove(team.players, table.find(team.players, who) :: number)
+	end
+	Fights.leave(who)
+	Shop.close(who)
+	WeaponService.setSafe(who, false)
+	who:SetAttribute("Match", nil)
+	who:SetAttribute("Team", nil)
+end
+
+-- The match someone is in, if they are in one.
+function Rounds.of(who: any): Match?
+	return byPlayer[who]
+end
+
+-- Every match going on now, oldest first.
+function Rounds.matches(): { Match }
+	return matches
+end
+
+-- Calls a match off: it ends at once with no winner.
+function Rounds.call(m: Match)
+	m.called = true
+end
+
+-- Plays a match to its end, and returns how it ended. The arena must be free (Arena.overlap) and nobody on
+-- either side in another match. It takes minutes: call it in a thread of its own.
+function Rounds.play(spec: Spec): Result
+	nextId += 1
+	local state = Instance.new("Configuration")
+	state.Name = tostring(nextId)
+	local teams: { Team } = { { key = "A", players = table.clone(spec.a), score = 0 }, { key = "B", players = table.clone(spec.b), score = 0 } }
+	local m: Match = {
+		id = nextId,
+		mode = spec.mode,
+		arena = spec.arena,
+		teams = teams,
+		started = {},
+		sides = {},
+		quit = {},
+		state = state,
+		phase = "starting",
+		round = 0,
+		site = nil,
+		swapped = false,
+		ends = 0,
+		called = false,
+		draws = 0,
+		held = {},
+		kills = {},
+		deaths = {},
+		wonRounds = {},
+	}
+	local withBot = false
 	for _, team in teams do
 		for _, player in team.players do
+			table.insert(m.started, player)
+			m.sides[player] = team.key
+			byPlayer[player] = m
+			Fights.enter(player, m, team.key)
+			player:SetAttribute("Match", m.id)
 			player:SetAttribute("Team", team.key)
+			withBot = withBot or Bot.is(player)
 		end
 	end
-	state:SetAttribute("ScoreA", 0)
-	state:SetAttribute("ScoreB", 0)
-	state:SetAttribute("Winner", "")
-	state:SetAttribute("Reason", "")
-	local duelists = {}
-	for _, team in teams do
-		table.move(team.players, 1, #team.players, #duelists + 1, duelists)
+	for name, value in {
+		Phase = "starting",
+		Until = 0,
+		Round = 0,
+		ScoreA = 0,
+		ScoreB = 0,
+		Arena = Arena.title(spec.arena),
+		Winner = "",
+		Reason = "",
+		View = CFrame.identity,
+		Bot = withBot,
+		Mode = spec.mode,
+		NameA = names(teams[1]),
+		NameB = names(teams[2]),
+	} :: { [string]: any } do
+		state:SetAttribute(name, value)
 	end
-	Shop.begin(duelists)
+	state.Parent = folder
+	table.insert(matches, m)
+	Shop.begin(m, m.started)
 
 	local won: Team? = nil
+	local reason = "rounds"
 	while not (won or m.called) do
-		local winner, reason = round(m)
+		local winner, why = round(m)
 		if winner then
 			winner.score += 1
+			m.draws = 0
 			state:SetAttribute("Score" .. winner.key, winner.score)
+			for _, player in winner.players do
+				m.wonRounds[player] = (m.wonRounds[player] or 0) + 1
+			end
+		else
+			m.draws += 1
 		end
 		-- Everyone is paid for the round, and keeps what they carry if they lived through it.
 		local results: { [Player]: Shop.Result } = {}
@@ -346,230 +379,149 @@ local function play(teams: { Team }, wanted: (() -> boolean)?)
 		end
 		Shop.settle(results)
 		state:SetAttribute("Winner", if winner then winner.key else "")
-		state:SetAttribute("Reason", reason)
+		state:SetAttribute("Reason", why)
 		local left = gone(m)
 		if left then
-			won = other(m, left)
+			won, reason = other(m, left), "left"
 		elseif winner and winner.score >= Config.WinRounds then
 			won = winner
+		elseif m.draws >= Config.Draws then
+			reason = "draw"
+			break
 		elseif not m.called then
-			set("over", Config.After)
+			set(m, "over", Config.After)
 			pause(Config.After, function()
 				return broken(m)
 			end)
 			left = gone(m)
 			if left then
-				won = other(m, left)
-				state:SetAttribute("Reason", "left")
+				won, reason = other(m, left), "left"
 			end
 		end
 	end
-	if won then
-		state:SetAttribute("Winner", won.key)
-		set("done", Config.MatchAfter)
-		pause(Config.MatchAfter)
-	end
-
-	-- The two leave the arena and go to the back of the line; the town is opened and put right for whoever
-	-- is next.
-	release()
-	WeaponService.setSafe(false)
-	for _, team in teams do
-		for _, player in team.players do
-			player:SetAttribute("Team", nil)
-			bench(player, nil)
-			local at = table.find(line, player)
-			if at then
-				table.remove(line, at)
-				table.insert(line, player)
-			end
-		end
-	end
-	match = nil
-	state:SetAttribute("Bot", false)
-	Shop.finish()
-	Arena.open()
-	Structure.restore()
-	UtilityService.clear()
-end
-
--- Practice, until there are enough players to fight.
-local function train()
-	Structure.setRebuild(practice.RebuildSeconds)
-	if practice.Dummies then
-		Dummies.start(practice.Dummies)
-	end
-	state:SetAttribute("Round", 0)
-	set("practice")
-	for _, player in line do
-		task.spawn(stand, player)
-	end
-	while not (enough() or botAsker() or botsOnly) do
-		task.wait(TICK)
-	end
-	Dummies.stop()
-end
-
-local function run()
-	while true do
-		if enough() then
-			local teams: { Team } = { { key = "A", players = {}, score = 0 }, { key = "B", players = {}, score = 0 } }
-			for index = 1, 2 * Config.TeamSize do
-				table.insert(teams[(index - 1) % 2 + 1].players, line[index])
-			end
-			play(teams)
-		elseif botAsker() or botsOnly then
-			-- Against a bot: the one who asked is side A. (In a test, a second bot is.)
-			local asker = botAsker()
-			local a: any = asker or Bot.new(BOTS .. " A")
-			local b: any = Bot.new(if asker then nil else BOTS .. " B")
-			play({ { key = "A", players = { a }, score = 0 }, { key = "B", players = { b }, score = 0 } }, function(): boolean
-				if asker then
-					return wantsBot[asker] == true and not enough()
-				end
-				return botsOnly
-			end)
-			for _, each in { a, b } do
-				if Bot.is(each) then
-					each:Destroy()
-				end
-			end
-		else
-			train()
-		end
-	end
-end
-
-local function onPlayer(player: Player)
-	table.insert(line, player)
-	player.CharacterAdded:Connect(function(character)
-		local humanoid = character:WaitForChild("Humanoid", ARRIVE)
-		if not (humanoid and humanoid:IsA("Humanoid")) then
-			return
-		end
-		humanoid.Died:Once(function()
-			-- In practice the dead come back by themselves. In a match the next round stands them up.
-			task.wait(CombatConfig.RespawnSeconds)
-			if phase == "practice" and player.Character == character then
-				stand(player)
-			end
-		end)
-	end)
-	if phase == "practice" then
-		task.spawn(stand, player)
+	if m.called then
+		reason = "called"
 	else
-		bench(player, match and match.site)
+		state:SetAttribute("Winner", if won then won.key else "")
+		if reason ~= "rounds" then
+			state:SetAttribute("Reason", reason)
+		end
+		set(m, "done", Config.MatchAfter)
+		pause(Config.MatchAfter, function()
+			return m.called
+		end)
 	end
+
+	-- The match is over: its part of the town is opened and put right for whoever is next, and its
+	-- duelists are nobody's enemies any more. The lobby takes them from here.
+	release(m)
+	local last = duelists(m)
+	for _, player in last do
+		byPlayer[player] = nil
+		Fights.leave(player)
+		WeaponService.setSafe(player, false)
+		player:SetAttribute("Match", nil)
+		player:SetAttribute("Team", nil)
+	end
+	Shop.finish(m)
+	if m.site then
+		Arena.open(m.site)
+	end
+	Structure.restore(Arena.inside(m.arena))
+	UtilityService.clear(m.started)
+	table.remove(matches, table.find(matches, m) :: number)
+	state:Destroy()
+	return {
+		match = m,
+		winner = if won then won.key else nil,
+		reason = reason,
+		scores = { teams[1].score, teams[2].score },
+		rounds = m.round,
+	}
 end
 
-local function onLeft(player: Player)
-	arriving[player] = nil
-	wantsBot[player] = nil
-	local at = table.find(line, player)
-	if at then
-		table.remove(line, at)
-	end
-	local team = teamOf(player)
-	if team then
-		table.remove(team.players, table.find(team.players, player) :: number)
-	end
-end
-
--- A hook for test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevRound:Invoke(what, ...)
---   "state"                  what the duel is doing now
---   "hurt", player, amount, by   takes that much off the player, as a shot to the body from `by` (if given) would
+-- A hook for test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevRound:Invoke(what, ...). It
+-- speaks of the match that began last. (DevLobby, in Lobby/Lobby, starts one.)
+--   "state"                  what that match is doing now; `matches` is how many are going on
+--   "hurt", who, amount, by  takes that much off a player (or a body), as a shot to the body from `by` (if
+--                            given) would; returns what was taken
 --   "clock", seconds         the fight under way ends in that many seconds if nobody wins it first
 --   "score", a, b            sets the rounds each side has won
---   "arenas", { names }, each   fights in those arenas from the next round on, `each` rounds in one
---   "restart"                calls the match under way off; a new one starts from nothing, in the first arena
---   "bots", on               bots fight each other, match after match, while nobody else is to be fought
+--   "restart"                calls the match off
 local function testHook()
 	local hook = Instance.new("BindableFunction")
 	hook.Name = "DevRound"
 	hook.OnInvoke = function(what: string, first: any, second: any, third: any): any
-		local m = match
+		local m = matches[#matches]
 		if what == "state" then
 			local teams = {}
 			if m then
 				for _, team in m.teams do
-					local names = {}
+					local all = {}
 					for _, player in team.players do
-						table.insert(names, player.Name)
+						table.insert(all, player.Name)
 					end
-					teams[team.key] = { players = names, score = team.score }
+					teams[team.key] = { players = all, score = team.score }
 				end
 			end
-			local waiting = {}
-			for _, player in line do
-				table.insert(waiting, player.Name)
-			end
 			return {
-				phase = phase,
+				matches = #matches,
+				id = if m then m.id else nil,
+				state = if m then m.state else nil,
+				phase = if m then m.phase else "lobby",
 				round = if m then m.round else 0,
-				arena = if m and m.site then m.site.key else nil,
+				arena = if m then m.arena else nil,
 				swapped = if m then m.swapped else false,
 				left = if m then m.ends - os.clock() else 0,
 				teams = teams,
-				line = waiting,
 			}
 		elseif what == "hurt" then
-			local character = (first :: Player).Character
+			-- `first` is a player, or a body (a bot's, a dummy's).
+			local character = if typeof(first) == "Instance" and first:IsA("Model") then first else (first :: Player).Character
 			if character then
 				return Combat.damage(character, second, { attacker = third, weapon = "rifle", zone = "body", from = character:GetPivot().Position })
 			end
-		elseif what == "clock" and m and phase == "fight" then
+		elseif what == "clock" and m and m.phase == "fight" then
 			m.ends = os.clock() + first
-			state:SetAttribute("Until", workspace:GetServerTimeNow() + first)
+			m.state:SetAttribute("Until", workspace:GetServerTimeNow() + first)
 		elseif what == "score" and m then
 			m.teams[1].score, m.teams[2].score = first, second
-			state:SetAttribute("ScoreA", first)
-			state:SetAttribute("ScoreB", second)
-		elseif what == "arenas" then
-			Config.Arenas = first
-			Config.RoundsEach = second or Config.RoundsEach
+			m.state:SetAttribute("ScoreA", first)
+			m.state:SetAttribute("ScoreB", second)
 		elseif what == "restart" and m then
 			m.called = true
-			roundsPlayed = 0
-		elseif what == "bots" then
-			botsOnly = first == true
 		end
 		return nil
 	end
 	hook.Parent = DesertFps
 end
 
-function Rounds.start(how: Practice)
-	practice = how
-	-- Bodies are given here, not by Roblox: a round decides when and where.
+function Rounds.start(hooks: boolean?)
+	-- Bodies are given by the lobby and by a match, not by Roblox: they decide when and where.
 	Players.CharacterAutoLoads = false
 
-	state = Instance.new("Configuration")
-	state.Name = "Round"
-	for name, value in { Phase = "practice", Until = 0, Round = 0, ScoreA = 0, ScoreB = 0, Arena = "", Winner = "", Reason = "", View = CFrame.identity, Bot = false } :: { [string]: any } do
-		state:SetAttribute(name, value)
-	end
-	state.Parent = Shared
+	folder = Instance.new("Folder")
+	folder.Name = "Matches"
+	folder.Parent = Shared
 
-	Players.PlayerAdded:Connect(onPlayer)
-	for _, player in Players:GetPlayers() do
-		onPlayer(player)
-	end
-	Players.PlayerRemoving:Connect(onLeft)
-	if how.TestHooks then
-		testHook()
-	end
-
-	-- From a client: Duel ("bot", whether they want to fight one).
-	Bot.start()
-	local duel = Instance.new("RemoteEvent")
-	duel.Name = "Duel"
-	duel.OnServerEvent:Connect(function(player: Player, what: unknown, on: unknown)
-		if what == "bot" and typeof(on) == "boolean" then
-			wantsBot[player] = on
+	-- Who killed whom in a match, for what the lobby makes of it afterwards.
+	table.insert(Combat.Died, function(victim, hit)
+		local dead = Fights.owner(victim)
+		local m = dead and byPlayer[dead]
+		if not (m and dead) then
+			return
+		end
+		m.deaths[dead] = (m.deaths[dead] or 0) + 1
+		local killer = hit.attacker
+		if killer and killer ~= dead and byPlayer[killer] == m then
+			m.kills[killer] = (m.kills[killer] or 0) + 1
 		end
 	end)
-	duel.Parent = Shared:WaitForChild("Remotes")
-	task.spawn(run)
+	Players.PlayerRemoving:Connect(Rounds.leave)
+	Bot.start()
+	if hooks then
+		testHook()
+	end
 end
 
 return Rounds

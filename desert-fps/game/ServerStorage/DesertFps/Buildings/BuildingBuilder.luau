@@ -71,8 +71,8 @@ local function standLamp(piece: string, cf: CFrame, parent: Instance, shadows: b
 end
 
 -- Builds one building with its north-west corner at `origin` (its -Z is north). Returns the model and
--- how many of each piece went into it.
-function BuildingBuilder.build(name: string, origin: CFrame, parent: Instance?): (Model, { [string]: number })
+-- how many of each piece went into it. `solid`: nothing in it breaks (the lobby); every piece is dressing.
+function BuildingBuilder.build(name: string, origin: CFrame, parent: Instance?, solid: boolean?): (Model, { [string]: number })
 	local data = BuildingData[name]
 	assert(data, `no building recipe called "{name}"`)
 
@@ -88,7 +88,7 @@ function BuildingBuilder.build(name: string, origin: CFrame, parent: Instance?):
 		local cf = origin * CFrame.new(item.pos[1], item.pos[3], -item.pos[2]) * CFrame.Angles(0, math.rad(item.turn), 0)
 		if Config.Lamp.Pieces[piece] then
 			standLamp(piece, cf, lamps, item.shadow)
-		elseif BreakData[piece] then
+		elseif BreakData[piece] and not solid then
 			local tint = item.tint and Color3.fromRGB(item.tint[1], item.tint[2], item.tint[3])
 			local placed = Breakable.place(piece, cf, structure, tint)
 			if Config.NoShadow[piece] then

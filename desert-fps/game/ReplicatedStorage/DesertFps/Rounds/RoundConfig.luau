@@ -1,11 +1,12 @@
 --!strict
--- A duel: who fights, how long a round is, where it is fought and how it reads. The server runs it
--- (ServerStorage Rounds/Rounds); the client shows it (Client/RoundClient). Times are seconds.
+-- A match: how long a round is, where it is fought and how it reads. The server runs it (ServerStorage
+-- Rounds/Rounds); the client shows it (Client/RoundClient). Who fights whom is the lobby's (Lobby/LobbyConfig).
+-- Times are seconds.
 return {
-	-- Players on a side. The plan has two spawn cells a side, for 2v2; only 1 has been played.
-	TeamSize = 1,
 	-- The first side to win this many rounds wins the match (the owner: "make it first to 7").
 	WinRounds = 7,
+	-- A match ends with no winner after this many rounds in a row that nobody won.
+	Draws = 3,
 
 	-- A round. Ready: both stand at their spawns and can look round and buy (Shop/ShopConfig), but not move,
 	-- shoot or throw; once both have said they are done buying it is cut short to its last Go seconds, the
@@ -19,13 +20,11 @@ return {
 	-- When the time is up the side with more health left wins the round; level on health, the side with more
 	-- armor; level on both, nobody (the owner agreed to "the player with more health winning").
 
-	-- Where it is fought: arenas of the town plan (plan/town.py ARENAS: market, teahouse, dyeworks, cistern,
-	-- courtyard), in this order. The duel stays in one for RoundsEach rounds and then moves to the next; a
-	-- new match carries on from where the last one stopped. Only the Market Square is listed: the others
-	-- close and spawn the same way (build/tests/test_rounds.luau stands a round in each) but nobody has
-	-- fought in them yet.
-	Arenas = { "market" },
-	RoundsEach = 2,
+	-- Where it is fought: arenas of the town plan (plan/town.py ARENAS). A match is played in one of them from
+	-- its first round to its last, picked by chance from those no other match overlaps. The Tea House and the
+	-- Cistern Hall share no ground, nor do the Courtyard House and the Dye Works, so two matches can go on at
+	-- once; the Market Square crosses all four, and is played only while nothing else is.
+	Arenas = { "teahouse", "cistern", "courtyard", "dyeworks", "market" },
 	-- The sides change ends every this many rounds, so each fights from both.
 	SwapEvery = 1,
 
@@ -43,20 +42,12 @@ return {
 	-- along at eye height (Eye studs above the street), inside the arena. Facing the middle of the arena put
 	-- the west side of the Market Square a stride from a house wall.
 	Facing = { Ways = 16, Eye = 5.5, Far = 200 },
-	-- Someone waiting for the next duel has no body and looks down on the arena from this high, this far
-	-- back from its middle (as a share of its shorter side).
+	-- Someone who watches a match has no body and looks down on the arena from this high, this far back from
+	-- its middle (as a share of its shorter side).
 	Bench = { Height = 90, Back = 0.9 },
 
-	-- The key that asks for a duel against a bot, in practice, and leaves one.
-	BotKey = Enum.KeyCode.P,
-
-	-- What the screen says. %d is the round's number, or the rounds to win; %s is a key.
+	-- What the screen says. %d is the round's number, or the rounds to win.
 	Words = {
-		Practice = "PRACTICE",
-		NoOpponent = "WAITING FOR AN OPPONENT",
-		DuelBot = "%s  DUEL A BOT",
-		LeaveBot = "%s  LEAVE",
-		Bench = "WAITING FOR THE NEXT DUEL",
 		Round = "ROUND %d",
 		FirstTo = "FIRST TO %d",
 		Fight = "FIGHT",
@@ -73,6 +64,7 @@ return {
 			time = "TIME UP: MORE HEALTH LEFT",
 			draw = "NOTHING BETWEEN YOU",
 			left = "OPPONENT LEFT",
+			called = "CALLED OFF",
 		},
 		-- The same, read by the side that lost the round, where it reads differently.
 		ReasonsLost = { time = "TIME UP: LESS HEALTH LEFT" },

@@ -2,7 +2,8 @@
 -- The shop. Server only: it keeps every duelist's credits and what they have bought, and decides every
 -- purchase. Prices and pay are ShopConfig.
 --
--- A duelist has an account for the length of a match (Rounds opens and closes them). Their kit is what they
+-- A duelist has an account for the length of a match (Rounds opens and closes them); the accounts of one
+-- match are a group, which is open for buying or not. Their kit is what they
 -- carry into the next round: the weapon of each slot, what is on each weapon and what was bought for it,
 -- their armor and their utility. The weapons and the utility ask for it when a body is made
 -- (WeaponService.Outfit, UtilityService.Supply). Whoever is alive when a round ends keeps their kit as it
@@ -42,11 +43,15 @@ type Account = {
 	lost: number, -- rounds lost in a row
 	ready: boolean,
 	askedAt: number,
+	group: Group,
 }
+-- The accounts of one match.
+type Group = { open: boolean }
 export type Result = "won" | "lost" | "drawn"
 
 local accounts: { [Player]: Account } = {}
-local open = false
+-- By what Rounds calls the match.
+local groups: { [any]: Group } = {}
 local remotes: { [string]: RemoteEvent } = {}
 
 local function startKit(): Kit
@@ -66,7 +71,7 @@ local function tell(player: Player, paid: number?)
 		return
 	end
 	remotes.Shop:FireClient(player, if account
-		then { credits = account.credits, open = open, ready = account.ready, owned = account.kit.owned, paid = paid }
+		then { credits = account.credits, open = account.group.open, ready = account.ready, owned = account.kit.owned, paid = paid }
 		else nil)
 end
 
@@ -102,7 +107,7 @@ end
 local function buy(player: Player, kind: string, name: string, slot: string?): boolean
 	local account = accounts[player]
 	local character = living(player)
-	if not (account and character and open) then
+	if not (account and character and account.group.open) then
 		return false
 	end
 	local kit = account.kit
@@ -155,7 +160,7 @@ local function onBuy(player: Player, kind: unknown, name: unknown, slot: unknown
 	end
 	account.askedAt = now
 	if kind == "ready" then
-		account.ready = open
+		account.ready = account.group.open
 	elseif typeof(name) == "string" and (slot == nil or typeof(slot) == "string") then
 		buy(player, kind, name, slot :: string?)
 	end
@@ -170,7 +175,7 @@ Shop.buy = buy
 function Shop.done(who: any)
 	local account = accounts[who]
 	if account then
-		account.ready = open
+		account.ready = account.group.open
 	end
 end
 
@@ -179,41 +184,64 @@ function Shop.account(who: any): { credits: number, kit: Kit }?
 	return accounts[who]
 end
 
-function Shop.isOpen(): boolean
-	return open
+-- Whether someone can buy now.
+function Shop.isOpen(who: any): boolean
+	local account = accounts[who]
+	return account ~= nil and account.group.open
 end
 
--- Opens an account for each of a match's players: the starting credits and kit.
-function Shop.begin(players: { Player })
+-- Opens an account for each of a match's players: the starting credits and kit. `match` is whatever the
+-- caller knows the match by.
+function Shop.begin(match: any, players: { Player })
+	local group: Group = { open = false }
+	groups[match] = group
 	for _, player in players do
-		accounts[player] = { credits = Config.Credits.Start, kit = startKit(), lost = 0, ready = false, askedAt = 0 }
+		accounts[player] = { credits = Config.Credits.Start, kit = startKit(), lost = 0, ready = false, askedAt = 0, group = group }
 		tell(player)
 	end
 end
 
--- Closes every account: everyone is in practice again.
-function Shop.finish()
-	open = false
-	for player in accounts do
-		accounts[player] = nil
-		tell(player)
+-- Closes one account: they are out of their match.
+function Shop.close(who: any)
+	if accounts[who] then
+		accounts[who] = nil
+		tell(who)
 	end
 end
 
--- Opens the shop for buying, or closes it. Opening it, nobody is ready yet.
-function Shop.setOpen(on: boolean)
-	open = on
+-- Closes every account of a match.
+function Shop.finish(match: any)
+	local group = groups[match]
+	groups[match] = nil
 	for player, account in accounts do
-		account.ready = false
-		tell(player)
+		if account.group == group then
+			accounts[player] = nil
+			tell(player)
+		end
 	end
 end
 
--- Whether every duelist still in the game has said they are done buying.
-function Shop.ready(): boolean
+-- Opens a match's shop for buying, or closes it. Opening it, nobody is ready yet.
+function Shop.setOpen(match: any, on: boolean)
+	local group = groups[match]
+	if not group then
+		return
+	end
+	group.open = on
+	for player, account in accounts do
+		if account.group == group then
+			account.ready = false
+			tell(player)
+		end
+	end
+end
+
+-- Whether every duelist of a match who is still in the game has said they are done buying.
+function Shop.ready(match: any): boolean
+	local group = groups[match]
 	local any = false
 	for player, account in accounts do
-		if player.Parent == Players then
+		if account.group == group and player.Parent == Players then
 			any = true
 			if not account.ready then
 				return false
@@ -280,7 +308,7 @@ function Shop.start()
 		if not account then
 			return true
 		end
-		return open and (name == nil or (account.kit.owned[slot] ~= nil and account.kit.owned[slot][name] == true))
+		return account.group.open and (name == nil or (account.kit.owned[slot] ~= nil and account.kit.owned[slot][name] == true))
 	end
 	UtilityService.Supply = function(player: Player, name: string): number?
 		local account = accounts[player]
@@ -318,15 +346,15 @@ function Shop.testHook()
 		local account = player and accounts[player]
 		if what == "state" then
 			return if account
-				then { credits = account.credits, kit = account.kit, ready = account.ready, lost = account.lost, open = open }
-				else { open = open }
+				then { credits = account.credits, kit = account.kit, ready = account.ready, lost = account.lost, open = account.group.open }
+				else { open = false }
 		elseif what == "buy" and player then
 			local bought = buy(player, first, second, third)
 			tell(player)
 			return bought
 		elseif what == "ready" then
 			for each, theirs in accounts do
-				theirs.ready = open
+				theirs.ready = theirs.group.open
 				tell(each)
 			end
 		elseif what == "credits" and account and player then

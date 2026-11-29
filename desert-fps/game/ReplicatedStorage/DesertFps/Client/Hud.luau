@@ -263,6 +263,8 @@ function Hud.new(playerGui: Instance, camera: Camera)
 
 	-- Right, above the rounds: the weapons carried, the one in hand picked out.
 	self.slots = block(gui, Vector2.new(1, 1), UDim2.new(1, -Config.Edge, 1, -Config.Edge - 120), Enum.FillDirection.Vertical, 4)
+	-- What only someone with a body reads.
+	self.ofBody = { vitals, rounds, self.slots }
 	self.slotLines = {} :: { [string]: TextLabel }
 
 	-- Under the crosshair: a reload filling up.
@@ -441,6 +443,17 @@ function Hud.notice(self: any, text: string, colour: Color3)
 			self.noticeLine.Visible = false
 		end
 	end)
+end
+
+-- Whether the player has a body: without one (watching a match) its health, rounds and weapons are not shown.
+function Hud.setBody(self: any, has: boolean)
+	for _, each in self.ofBody do
+		each.Visible = has
+	end
+	if not has then
+		self.crosshair.Visible = false
+		self.sightCross.Visible = false
+	end
 end
 
 -- The duel: the rounds the player's side has won and the other's (nil for no numbers: practice), and the

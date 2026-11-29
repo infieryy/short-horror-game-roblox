@@ -11,7 +11,8 @@ local DestructionConfig = require(DesertFps.Destruction.DestructionConfig)
 local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local Combat = require(DesertFps.Combat.Combat)
-local Rounds = require(DesertFps.Rounds.Rounds)
+local Lobby = require(DesertFps.Lobby.Lobby)
+local Profile = require(DesertFps.Profile.Profile)
 local Shop = require(DesertFps.Shop.Shop)
 local TownConfig = require(DesertFps.Town.TownConfig)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
@@ -21,6 +22,7 @@ Combat.start()
 WeaponService.start()
 UtilityService.start()
 Shop.start()
+Profile.start()
 
 -- Buildings come down when what holds them up is destroyed.
 Structure.start(DevConfig.RebuildSeconds)
@@ -44,6 +46,7 @@ if DevConfig.TestHooks then
 	end
 	damage.Parent = DesertFps
 	Shop.testHook()
+	Profile.testHook()
 	UtilityService.testHook()
 	require(DesertFps.Bot.Bot).testHook()
 	-- The client makes its own hook when it sees this (WeaponClient).
@@ -75,27 +78,11 @@ local function onCharacter(character: Model)
 	character.DescendantAdded:Connect(group)
 end
 
-local function devSpawn(): SpawnLocation?
-	local node: Instance? = workspace
-	for _, name in DevConfig.SpawnPath or {} do
-		node = node and node:FindFirstChild(name)
-	end
-	return if node and node:IsA("SpawnLocation") then node else nil
-end
-
 local function onPlayer(player: Player)
-	local spawn = devSpawn()
-	if spawn then
-		player.RespawnLocation = spawn
-	end
 	player.CharacterAdded:Connect(onCharacter)
 	local character = player.Character
 	if character then
 		onCharacter(character)
-		if spawn then
-			-- Already spawned somewhere else before this script ran.
-			character:PivotTo(spawn.CFrame + Vector3.new(0, 4, 0))
-		end
 	end
 end
 Players.PlayerAdded:Connect(onPlayer)
@@ -103,8 +90,9 @@ for _, player in Players:GetPlayers() do
 	onPlayer(player)
 end
 
--- In practice a piece stands up again some time after it is completely destroyed (DevConfig.RebuildSeconds).
--- In a match it stays down until the round is over, and Rounds stands the whole town up at once.
+-- Practising in the town (a test, Lobby's "town"), a piece stands up again some time after it is completely
+-- destroyed (DevConfig.RebuildSeconds). In a match it stays down until the round is over, and Rounds stands
+-- that part of the town up at once.
 local function rebuild(model: Instance)
 	if not model:IsA("Model") then
 		return
@@ -130,5 +118,5 @@ for _, model in CollectionService:GetTagged(Breakable.Tag) do
 	rebuild(model)
 end
 
--- Last, once every player is given the practice spawn above: the duel, which gives out the bodies.
-Rounds.start(DevConfig)
+-- Last: the lobby, which gives out the bodies and starts the matches.
+Lobby.start(DevConfig)

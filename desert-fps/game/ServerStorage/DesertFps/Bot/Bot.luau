@@ -48,7 +48,9 @@ local Bot = {}
 Bot.__index = Bot
 
 -- What a round is to a bot: the arena's cells, who it fights, and where they start.
-export type Round = { rect: { number }, enemy: any, enemyHome: Vector3 }
+-- `state` is where the match says how far it has got (Rounds/Rounds lists its attributes).
+-- `enemies` is everyone on the other side; the bot fights the nearest of them who is alive (`enemy`).
+export type Round = { rect: { number }, enemy: any, enemies: { any }?, enemyHome: Vector3, state: Instance }
 -- Where it believes the enemy is, and since when. `known`: it saw, heard or was told; otherwise it is a guess
 -- (where they start, somewhere to look). `keep`: a guess is kept until then even when it is old, so that
 -- the bot gets there to check it.
@@ -104,14 +106,15 @@ local function clear(from: Vector3, to: Vector3, params: RaycastParams): boolean
 	return workspace:Raycast(from, to - from, params) == nil
 end
 
-function Bot.new(name: string?)
+-- `skill` is a key of BotConfig.Skills; left out, it is BotConfig.Skill.
+function Bot.new(name: string?, skill: string?)
 	local self = setmetatable({}, Bot)
 	self.Name = name or Config.Name
 	self.DisplayName = self.Name
 	self.Parent = Players -- it is "in the game" for as long as it exists
 	self.Character = nil :: Model?
 	self.attributes = {}
-	self.skill = (Config.Skills :: any)[Config.Skill]
+	self.skill = (Config.Skills :: any)[skill or Config.Skill] or (Config.Skills :: any)[Config.Skill]
 	self.random = Random.new()
 	self.round = nil :: Round?
 	self.nav = nil :: any
@@ -183,7 +186,7 @@ end
 
 local function buy(self: any)
 	local account = Shop.account(self)
-	if not (account and Shop.isOpen()) then
+	if not (account and Shop.isOpen(self)) then
 		return
 	end
 	-- Without a rifle and short of one: what would buy it next round, even after a loss, is kept, unless
@@ -382,17 +385,28 @@ end
 
 -- ---------------------------------------------------------------- thinking
 
-local roundState: Instance? = nil
-
 local function think(self: any)
 	local mind = self.mind
 	local now = os.clock()
 	local character, humanoid, root, head = bodyOf(self)
 	local round = self.round :: Round?
 	local held = WeaponService.held(self)
-	roundState = roundState or Shared:FindFirstChild("Round")
-	if not (character and humanoid and root and head and round and held and roundState) then
+	if not (character and humanoid and root and head and round and held) then
 		return
+	end
+	local roundState = round.state
+	if round.enemies and #round.enemies > 1 then
+		local nearest, nearestFar = nil, math.huge
+		for _, each in round.enemies do
+			local _, theirHumanoid, theirRoot = bodyOf(each)
+			if theirHumanoid and theirRoot then
+				local far = (theirRoot.Position - root.Position).Magnitude
+				if far < nearestFar then
+					nearest, nearestFar = each, far
+				end
+			end
+		end
+		round.enemy = nearest or round.enemy
 	end
 	local phase = roundState:GetAttribute("Phase")
 	local skill = self.skill

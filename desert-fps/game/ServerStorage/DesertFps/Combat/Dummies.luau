@@ -13,7 +13,9 @@ local TownBuilder = require(script.Parent.Parent.Town.TownBuilder)
 
 local Dummies = {}
 
-export type Spot = { Row: number, Column: number, Armor: string, Pace: number? }
+-- A dummy stands in the middle of a plan cell of the town (Row, Column), or at a place of its own (At: where
+-- its feet are, and which way it looks).
+export type Spot = { Row: number?, Column: number?, At: CFrame?, Armor: string, Pace: number? }
 
 local FOLDER = "Dummies"
 -- A dummy is one flat colour, so nobody takes it for a player.
@@ -25,10 +27,10 @@ local folder: Folder? = nil
 -- Moves on each time the dummies are stood or sent away: one that was to stand up again then does not.
 local turn = 0
 
-local function pace(humanoid: Humanoid, middle: Vector3, reach: number)
+local function pace(humanoid: Humanoid, middle: Vector3, reach: number, along: Vector3)
 	local side = 1
 	while humanoid.Health > 0 and humanoid.Parent do
-		humanoid:MoveTo(middle + Vector3.new(side * reach / 2, 0, 0))
+		humanoid:MoveTo(middle + along * (side * reach / 2))
 		humanoid.MoveToFinished:Wait()
 		side = -side
 	end
@@ -52,8 +54,9 @@ local function stand(spot: Spot, into: Instance, mine: number)
 	humanoid.DisplayName = if spot.Armor == "none" then "Dummy (no armor)" else `Dummy ({spot.Armor} armor)`
 	humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOn
 
-	-- Middle of the plan cell, standing on the street.
-	local at = TownBuilder.cellCorner(spot.Row, spot.Column) * CFrame.new(4, humanoid.HipHeight + 1.5, 4)
+	-- Middle of the plan cell, standing on the street; or where it is told.
+	local feet = spot.At or TownBuilder.cellCorner(spot.Row or 0, spot.Column or 0) * CFrame.new(4, 0, 4)
+	local at = feet * CFrame.new(0, humanoid.HipHeight + 1.5, 0)
 	model:PivotTo(at)
 	model.Parent = into
 	local root = model:FindFirstChild("HumanoidRootPart")
@@ -67,7 +70,7 @@ local function stand(spot: Spot, into: Instance, mine: number)
 		task.delay(CombatConfig.RespawnSeconds, stand, spot, into, mine)
 	end)
 	if spot.Pace then
-		task.spawn(pace, humanoid, at.Position, spot.Pace)
+		task.spawn(pace, humanoid, at.Position, spot.Pace, at.RightVector)
 	end
 end
 

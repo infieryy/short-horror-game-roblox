@@ -1246,6 +1246,8 @@ function Hud.new(playerGui: Instance, camera: Camera)
 
 	-- Right, above the rounds: the weapons carried, the one in hand picked out.
 	self.slots = block(gui, Vector2.new(1, 1), UDim2.new(1, -Config.Edge, 1, -Config.Edge - 120), Enum.FillDirection.Vertical, 4)
+	-- What only someone with a body reads.
+	self.ofBody = { vitals, rounds, self.slots }
 	self.slotLines = {} :: { [string]: TextLabel }
 
 	-- Under the crosshair: a reload filling up.
@@ -1424,6 +1426,17 @@ function Hud.notice(self: any, text: string, colour: Color3)
 			self.noticeLine.Visible = false
 		end
 	end)
+end
+
+-- Whether the player has a body: without one (watching a match) its health, rounds and weapons are not shown.
+function Hud.setBody(self: any, has: boolean)
+	for _, each in self.ofBody do
+		each.Visible = has
+	end
+	if not has then
+		self.crosshair.Visible = false
+		self.sightCross.Visible = false
+	end
 end
 
 -- The duel: the rounds the player's side has won and the other's (nil for no numbers: practice), and the
@@ -2038,6 +2051,494 @@ end
 
 return LoadoutMenu
 ]=] },
+	{ path = { "ReplicatedStorage", "DesertFps", "Client", "LobbyClient" }, class = "ModuleScript", source = [=[
+--!strict
+-- The player's side of the lobby: the line at the top that says where they stand (in line, matched, about
+-- to start), the keys along the bottom, their level and rank in the corner, the menu, and what a match did
+-- to their record when it is over. The server decides all of it (ServerStorage Lobby/Lobby, Profile/Profile);
+-- this shows it and asks, with the Duel remote.
+-- The menu has four pages: PLAY (a line to join for each kind of match, how good the bot is, and in a match
+-- a way to give it up), WATCH (the matches going on), PROFILE (the player's record) and TOP PLAYERS.
+
+local ContextActionService = game:GetService("ContextActionService")
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+local Config = require(Shared:WaitForChild("Lobby"):WaitForChild("LobbyConfig"))
+local ProfileConfig = require(Shared:WaitForChild("Profile"):WaitForChild("ProfileConfig"))
+local Progress = require(Shared.Profile:WaitForChild("Progress"))
+local HudConfig = require(script.Parent.HudConfig)
+local Hud = require(script.Parent.Hud)
+
+local LobbyClient = {}
+
+local Words = Config.Words
+local Menu = HudConfig.Menu
+local player = Players.LocalPlayer
+
+-- The player's record as the server last told it (Profile/Profile), or nil before it has.
+local record: { [string]: any }? = nil
+local shown = false
+local page = "Play"
+local root: Frame
+local body: Frame
+local tabs: { [string]: TextButton } = {}
+local card: TextLabel
+local hint: TextLabel
+local summary: Frame
+local summaryUntil = 0
+local refresh: () -> () = function() end
+local hasBody: boolean? = nil
+local lineShown = ""
+
+local function remote(name: string): RemoteEvent
+	return Shared:WaitForChild("Remotes"):WaitForChild(name) :: RemoteEvent
+end
+
+local function ask(what: string, value: any?)
+	remote("Duel"):FireServer(what, value)
+end
+
+local function keyName(key: Enum.KeyCode): string
+	local name = UserInputService:GetStringForKeyCode(key)
+	return if name == "" then key.Name else name
+end
+
+local function padding(target: Instance, x: number, y: number)
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, x), UDim.new(0, x)
+	pad.PaddingTop, pad.PaddingBottom = UDim.new(0, y), UDim.new(0, y)
+	pad.Parent = target
+end
+
+local function list(target: Instance, direction: Enum.FillDirection, gap: number): UIListLayout
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = direction
+	layout.Padding = UDim.new(0, gap)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.VerticalAlignment = Enum.VerticalAlignment.Center
+	layout.Parent = target
+	return layout
+end
+
+local function round(target: Instance)
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, Menu.Corner)
+	corner.Parent = target
+end
+
+-- A row of the menu: things side by side.
+local function row(parent: Instance, order: number): Frame
+	local frame = Instance.new("Frame")
+	frame.BackgroundTransparency = 1
+	frame.Size = UDim2.fromScale(1, 0)
+	frame.AutomaticSize = Enum.AutomaticSize.Y
+	frame.LayoutOrder = order
+	list(frame, Enum.FillDirection.Horizontal, Menu.ChoiceGap)
+	frame.Parent = parent
+	return frame
+end
+
+local function text(parent: Instance, words: string, size: number, order: number, width: number?): TextLabel
+	local label = Hud.label(parent, size, if size >= HudConfig.Medium then HudConfig.Font else HudConfig.CaptionFont, Enum.TextXAlignment.Left)
+	label.Text = words
+	label.LayoutOrder = order
+	if width then
+		label.AutomaticSize = Enum.AutomaticSize.Y
+		label.Size = UDim2.fromOffset(width, 0)
+	end
+	return label
+end
+
+-- Something to click. `on`: it is the one chosen.
+local function button(parent: Instance, words: string, order: number, on: boolean, act: () -> ()): TextButton
+	local made = Instance.new("TextButton")
+	made.AutoButtonColor = false
+	made.AutomaticSize = Enum.AutomaticSize.XY
+	made.LayoutOrder = order
+	made.Font = HudConfig.Font
+	made.TextSize = HudConfig.Small
+	made.Text = words
+	made.BackgroundColor3 = if on then HudConfig.Accent else HudConfig.Ink
+	made.BackgroundTransparency = if on then 0 else Menu.Choice
+	made.TextColor3 = if on then HudConfig.Shade else HudConfig.Ink
+	made.BorderSizePixel = 0
+	padding(made, Menu.ChoicePadding.X, Menu.ChoicePadding.Y)
+	round(made)
+	if not on then
+		made.MouseEnter:Connect(function()
+			made.BackgroundTransparency = Menu.ChoiceUnder
+		end)
+		made.MouseLeave:Connect(function()
+			made.BackgroundTransparency = Menu.Choice
+		end)
+	end
+	made.Activated:Connect(act)
+	made.Parent = parent
+	return made
+end
+
+-- ---------------------------------------------------------------- the menu's pages
+local pages: { [string]: (into: Frame) -> () } = {}
+
+function pages.Play(into: Frame)
+	local words = Words.Menu
+	if player:GetAttribute("Match") ~= nil then
+		button(row(into, 1), words.Forfeit, 1, false, function()
+			ask("leave")
+			LobbyClient.show(false)
+		end)
+		return
+	end
+	local queued = player:GetAttribute("Queue") :: string?
+	for order, mode in Config.Order do
+		local settings = (Config.Modes :: any)[mode]
+		local line = row(into, order)
+		text(line, settings.Title, HudConfig.Medium, 1, 260)
+		if settings.Bot then
+			local skill = (player:GetAttribute("BotSkill") :: string?) or Config.BotSkill
+			for index, name in Config.BotSkills do
+				button(line, string.upper(name), 1 + index, name == skill, function()
+					ask("skill", name)
+				end)
+			end
+			button(line, settings.Title, 9, false, function()
+				ask("queue", mode)
+				LobbyClient.show(false)
+			end)
+		elseif queued == mode then
+			button(line, words.Cancel, 2, true, function()
+				ask("leave")
+			end)
+		else
+			button(line, words.Find, 2, false, function()
+				ask("queue", mode)
+			end)
+		end
+	end
+end
+
+function pages.Watch(into: Frame)
+	local words = Words.Menu
+	local matches = Shared:FindFirstChild("Matches")
+	local any = false
+	for order, match in (if matches then matches:GetChildren() else {}) do
+		any = true
+		local line = string.format(
+			words.Versus,
+			match:GetAttribute("NameA") or "",
+			match:GetAttribute("ScoreA") or 0,
+			match:GetAttribute("ScoreB") or 0,
+			match:GetAttribute("NameB") or ""
+		)
+		button(row(into, order), `{line}     {match:GetAttribute("Arena") or ""}`, 1, false, function()
+			ask("watch", tonumber(match.Name))
+			LobbyClient.show(false)
+		end)
+	end
+	if not any then
+		text(into, words.NoMatches, HudConfig.Small, 1)
+	end
+end
+
+function pages.Profile(into: Frame)
+	local words = ProfileConfig.Words
+	local mine = record
+	if not mine then
+		return
+	end
+	local level, inLevel, need = Progress.level(mine.xp or 0)
+	text(into, `{string.format(words.Level, level)}     {inLevel} / {need}`, HudConfig.Medium, 1)
+	local rating = text(into, `{string.upper(Progress.rank(mine.rating))}     {string.format(words.Rating, mine.rating)}`, HudConfig.Medium, 2)
+	rating.TextColor3 = HudConfig.Accent
+	for order, stat in words.Stats do
+		local line = row(into, 2 + order)
+		local caption = text(line, stat[2], HudConfig.Small, 1, 260)
+		caption.TextTransparency = HudConfig.Dim
+		text(line, tostring(mine[stat[1]] or 0), HudConfig.Small, 2)
+	end
+	if mine.saved == false then
+		text(into, words.Unsaved, HudConfig.Small, 99).TextColor3 = HudConfig.Harm
+	end
+end
+
+function pages.Top(into: Frame)
+	local top = Shared:FindFirstChild("Top")
+	local encoded = top and top:GetAttribute("List")
+	local ok, rows = pcall(function()
+		return HttpService:JSONDecode(encoded :: string)
+	end)
+	if not ok or typeof(rows) ~= "table" then
+		return
+	end
+	for order, each in rows do
+		local line = row(into, order)
+		text(line, tostring(order), HudConfig.Small, 1, 50).TextTransparency = HudConfig.Dim
+		text(line, tostring(each.name), HudConfig.Small, 2, 320)
+		text(line, tostring(each.rating), HudConfig.Small, 3, 110).TextColor3 = HudConfig.Accent
+		text(line, string.upper(Progress.rank(each.rating)), HudConfig.Small, 4).TextTransparency = HudConfig.Dim
+	end
+end
+
+local ORDER = { "Play", "Watch", "Profile", "Top" }
+
+local function draw()
+	for name, tab in tabs do
+		local on = name == page
+		tab.BackgroundColor3 = if on then HudConfig.Accent else HudConfig.Ink
+		tab.BackgroundTransparency = if on then 0 else Menu.Choice
+		tab.TextColor3 = if on then HudConfig.Shade else HudConfig.Ink
+	end
+	for _, child in body:GetChildren() do
+		if not child:IsA("UIListLayout") then
+			child:Destroy()
+		end
+	end
+	pages[page](body)
+end
+
+-- Whether the menu is up: the mouse is free and the weapon does nothing meanwhile.
+function LobbyClient.shown(): boolean
+	return shown
+end
+
+function LobbyClient.show(on: boolean)
+	shown = on
+	root.Visible = on
+	if on then
+		draw()
+	end
+end
+
+-- ---------------------------------------------------------------- the lines
+-- The line at the top while the player is in no match.
+function LobbyClient.line(): string
+	local starts = player:GetAttribute("Starts") :: number?
+	local queued = player:GetAttribute("Queue") :: string?
+	if player:GetAttribute("Town") then
+		return Words.Town
+	elseif starts then
+		return string.format(Words.Starts, math.max(1, math.ceil(starts - workspace:GetServerTimeNow())))
+	elseif queued == "arena" then
+		return Words.NoArena
+	elseif queued and (Config.Modes :: any)[queued] then
+		return string.format(Words.Queued, (Config.Modes :: any)[queued].Title)
+	end
+	return Words.Lobby
+end
+
+local function bottom(): string
+	if player:GetAttribute("Watch") ~= nil then
+		return string.format(Words.Watching, keyName(Config.Keys.Next), keyName(Config.Keys.Back))
+	elseif player:GetAttribute("Match") ~= nil or player:GetAttribute("Town") then
+		return ""
+	end
+	return string.format(Words.Hint, keyName(Config.Keys.Menu))
+end
+
+local function writeCard()
+	local level, rank, streak = player:GetAttribute("Level"), player:GetAttribute("Rank"), player:GetAttribute("Streak")
+	local parts = {}
+	if level then
+		table.insert(parts, string.format(ProfileConfig.Words.Level, level))
+	end
+	if rank then
+		table.insert(parts, string.upper(tostring(rank)))
+	end
+	if typeof(streak) == "number" and streak >= 2 then
+		table.insert(parts, string.format(ProfileConfig.Words.Streak, streak))
+	end
+	card.Text = table.concat(parts, "   ")
+	card.Visible = player:GetAttribute("Match") == nil
+end
+
+-- What a match did to the player's record, shown for a while when they are back in the lobby.
+local function showSummary(told: { [string]: any })
+	local words = ProfileConfig.Words.Summary
+	for _, child in summary:GetChildren() do
+		if child:IsA("TextLabel") then
+			child:Destroy()
+		end
+	end
+	local title = if told.won == true then words.Won elseif told.won == false then words.Lost else words.Drawn
+	local scores = told.scores or { 0, 0 }
+	local head = text(summary, `{title}   {scores[1]} : {scores[2]}`, HudConfig.Medium, 1)
+	head.TextColor3 = if told.won == true then HudConfig.Accent elseif told.won == false then HudConfig.Harm else HudConfig.Ink
+	local order = 1
+	local function add(words_: string, colour: Color3?)
+		order += 1
+		local line = text(summary, words_, HudConfig.Small, order)
+		line.TextColor3 = colour or HudConfig.Ink
+	end
+	if told.rating then
+		local moved = told.rating[2] - told.rating[1]
+		add(string.format(words.Rating, told.rating[2], if moved >= 0 then `+{moved}` else tostring(moved)), HudConfig.Accent)
+	elseif told.ranked == false then
+		add(words.Unranked)
+	end
+	if told.xp then
+		add(string.format(words.Xp, told.xp))
+	end
+	if told.level and told.level[2] > told.level[1] then
+		add(string.format(words.LevelUp, told.level[2]), HudConfig.Accent)
+	end
+	if typeof(told.streak) == "number" and told.streak >= 2 then
+		add(string.format(words.Streak, told.streak), HudConfig.Accent)
+	end
+	summary.Visible = true
+	summaryUntil = os.clock() + 12
+end
+
+-- `hud` is the display (its `gui` is scaled to the screen). `changed` is called when the line at the top
+-- should be read again.
+function LobbyClient.start(hud: any, changed: () -> ())
+	refresh = changed
+	local gui: ScreenGui = hud.gui
+
+	-- The player's level and rank, top left; the keys, along the bottom.
+	card = Hud.label(gui, HudConfig.Small, HudConfig.Font, Enum.TextXAlignment.Left)
+	card.Name = "ProfileCard"
+	card.Position = UDim2.fromOffset(HudConfig.Edge, HudConfig.Duel.Top)
+	card.TextColor3 = HudConfig.Accent
+	hint = Hud.label(gui, HudConfig.Small, HudConfig.CaptionFont, Enum.TextXAlignment.Center)
+	hint.Name = "LobbyHint"
+	hint.AnchorPoint = Vector2.new(0.5, 1)
+	hint.Position = UDim2.new(0.5, 0, 1, -HudConfig.Edge / 2)
+
+	summary = Instance.new("Frame")
+	summary.Name = "Summary"
+	summary.AnchorPoint = Vector2.new(0.5, 0)
+	summary.Position = UDim2.new(0.5, 0, 0, HudConfig.Duel.Top + 110)
+	summary.AutomaticSize = Enum.AutomaticSize.XY
+	summary.BackgroundColor3 = HudConfig.Shade
+	summary.BackgroundTransparency = Menu.Panel
+	summary.BorderSizePixel = 0
+	summary.Visible = false
+	padding(summary, Menu.Padding, Menu.Gap)
+	local stack = list(summary, Enum.FillDirection.Vertical, 8)
+	stack.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	round(summary)
+	summary.Parent = gui
+
+	root = Instance.new("Frame")
+	root.Name = "LobbyMenu"
+	root.BackgroundTransparency = 1
+	root.Size = UDim2.fromScale(1, 1)
+	root.ZIndex = 10
+	root.Visible = false
+	-- Everything behind is dimmed. A button that is Modal frees the mouse while it shows.
+	local behind = Instance.new("TextButton")
+	behind.Text = ""
+	behind.AutoButtonColor = false
+	behind.Modal = true
+	behind.AnchorPoint = Vector2.new(0.5, 0.5)
+	behind.Position = UDim2.fromScale(0.5, 0.5)
+	behind.Size = UDim2.fromScale(1 / HudConfig.SmallestScale, 1 / HudConfig.SmallestScale)
+	behind.BackgroundColor3 = HudConfig.Shade
+	behind.BackgroundTransparency = Menu.Behind
+	behind.BorderSizePixel = 0
+	behind.Activated:Connect(function()
+		LobbyClient.show(false)
+	end)
+	behind.Parent = root
+	local panel = Instance.new("Frame")
+	panel.Active = true
+	panel.AnchorPoint = Vector2.new(0.5, 0.5)
+	panel.Position = UDim2.fromScale(0.5, 0.5)
+	panel.Size = UDim2.fromOffset(Menu.Width, 0)
+	panel.AutomaticSize = Enum.AutomaticSize.Y
+	panel.BackgroundColor3 = HudConfig.Shade
+	panel.BackgroundTransparency = Menu.Panel
+	panel.BorderSizePixel = 0
+	padding(panel, Menu.Padding, Menu.Padding)
+	list(panel, Enum.FillDirection.Vertical, Menu.Gap).VerticalAlignment = Enum.VerticalAlignment.Top
+	round(panel)
+	panel.Parent = root
+	local top = row(panel, 1)
+	for order, name in ORDER do
+		tabs[name] = button(top, (Words.Menu :: any)[name], order, false, function()
+			page = name
+			draw()
+		end)
+	end
+	body = Instance.new("Frame")
+	body.Name = "Page"
+	body.BackgroundTransparency = 1
+	body.Size = UDim2.fromScale(1, 0)
+	body.AutomaticSize = Enum.AutomaticSize.Y
+	body.LayoutOrder = 2
+	list(body, Enum.FillDirection.Vertical, Menu.ChoiceGap + 4).VerticalAlignment = Enum.VerticalAlignment.Top
+	body.Parent = panel
+	local foot = text(panel, string.format(Words.Menu.Close, keyName(Config.Keys.Menu)), HudConfig.Small, 3)
+	foot.TextTransparency = HudConfig.Dim
+	root.Parent = gui
+
+	-- What the server says of the player: the menu and the lines are read again.
+	local function reread()
+		writeCard()
+		hint.Text = bottom()
+		refresh()
+		if shown then
+			draw()
+		end
+	end
+	player.AttributeChanged:Connect(reread)
+	task.spawn(function()
+		remote("Profile").OnClientEvent:Connect(function(told)
+			record = told
+			reread()
+		end)
+	end)
+	task.spawn(function()
+		remote("Summary").OnClientEvent:Connect(showSummary)
+	end)
+	local matches = Shared:WaitForChild("Matches")
+	matches.ChildAdded:Connect(reread)
+	matches.ChildRemoved:Connect(reread)
+	reread()
+
+	ContextActionService:BindAction("LobbyMenu", function(_, state)
+		if state == Enum.UserInputState.Begin then
+			LobbyClient.show(not shown)
+		end
+		return Enum.ContextActionResult.Pass
+	end, false, Config.Keys.Menu)
+	-- Watching a match: on to the next one, back to the one before, or back to the lobby.
+	ContextActionService:BindAction("LobbyWatch", function(_, state, input)
+		if state == Enum.UserInputState.Begin and player:GetAttribute("Watch") ~= nil then
+			if input.KeyCode == Config.Keys.Back then
+				ask("leave")
+			else
+				ask("watch", if input.KeyCode == Config.Keys.Next then "next" else "previous")
+			end
+		end
+		return Enum.ContextActionResult.Pass
+	end, false, Config.Keys.Next, Config.Keys.Previous, Config.Keys.Back)
+
+	RunService.Heartbeat:Connect(function()
+		if summary.Visible and os.clock() > summaryUntil then
+			summary.Visible = false
+		end
+		local has = player.Character ~= nil
+		if has ~= hasBody then
+			hasBody = has
+			hud:setBody(has)
+		end
+		-- The count before a pad's match starts moves on by itself.
+		local line = LobbyClient.line()
+		if line ~= lineShown then
+			lineShown = line
+			refresh()
+		end
+	end)
+end
+
+return LobbyClient
+]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Client", "MarkConfig" }, class = "ModuleScript", source = [=[
 --!strict
 -- How the marks shots leave on the town look (Client/BulletMarks).
@@ -2121,15 +2622,15 @@ return {
 ]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Client", "RoundClient" }, class = "ModuleScript", source = [=[
 --!strict
--- The player's side of the duel: the score, the clock and the banners, and the view from the bench. The
--- server runs the duel and says where it has got to in attributes on ReplicatedStorage.DesertFps.Round
--- (ServerStorage Rounds/Rounds lists them); this shows it. The player's own side is their attribute "Team".
+-- The player's side of a match: the score, the clock and the banners, and the view of someone who watches
+-- one. The server runs every match and says where each has got to in attributes on
+-- ReplicatedStorage.DesertFps.Matches.<id> (ServerStorage Rounds/Rounds lists them); this shows the one the
+-- player is in (their attributes "Match" and "Team") or watches ("Watch"). In neither, the player is in the
+-- lobby, and the line at the top is the lobby's (Client/LobbyClient).
 
-local ContextActionService = game:GetService("ContextActionService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
 
 local Shared = ReplicatedStorage:WaitForChild("DesertFps")
 local Config = require(Shared:WaitForChild("Rounds"):WaitForChild("RoundConfig"))
@@ -2139,25 +2640,38 @@ local RoundClient = {}
 
 local Words = Config.Words
 local player = Players.LocalPlayer
-local state: Instance
+local matches: Instance
+local state: Instance? = nil
+local heard: RBXScriptConnection? = nil
 local hud: any
-local phase = "practice"
+local phase = "lobby"
 local fightSince = 0 -- when the fight began, by this client's clock
 local readyLine: (() -> string?)? = nil
+local lobbyLine: (() -> string)? = nil
 local clockShown = ""
 
 -- Whether weapons are on safe: during the countdown nobody shoots or throws.
 function RoundClient.safe(): boolean
-	return phase == "ready"
+	return phase == "ready" and player:GetAttribute("Team") ~= nil
+end
+
+-- Where the player's match has got to: "lobby" in none, or its phase.
+function RoundClient.phase(): string
+	return phase
+end
+
+-- The match the player is in or watches, as the server tells it, if there is one.
+function RoundClient.match(): Instance?
+	return state
 end
 
 local function read(name: string): any
-	return state:GetAttribute(name)
+	return if state then state:GetAttribute(name) else nil
 end
 
 -- Seconds until the phase ends; nil if it has no end.
 local function left(): number?
-	local ends = read("Until") :: number
+	local ends = (read("Until") :: number?) or 0
 	return if ends > 0 then math.max(0, ends - workspace:GetServerTimeNow()) else nil
 end
 
@@ -2168,32 +2682,32 @@ end
 
 -- Everything but the clock: drawn again whenever the server says something new.
 local function show()
+	if not state then
+		phase = "lobby"
+		hud:setDuel(nil, nil, if lobbyLine then lobbyLine() else "")
+		hud:setBanner(nil)
+		return
+	end
 	phase = read("Phase")
 	local mine = player:GetAttribute("Team") :: string?
 	local scores = { A = read("ScoreA") :: number, B = read("ScoreB") :: number }
 	local winner, reason = read("Winner") :: string, read("Reason") :: string
 	local firstTo = string.format(Words.FirstTo, Config.WinRounds)
 
-	local key = UserInputService:GetStringForKeyCode(Config.BotKey)
-	key = if key == "" then Config.BotKey.Name else key
-	if phase == "practice" then
-		hud:setDuel(nil, nil, `{Words.Practice}   {Words.NoOpponent}   {string.format(Words.DuelBot, key)}`)
-		hud:setBanner(nil)
-		return
-	end
-	if read("Bot") and mine then
-		firstTo ..= "   " .. string.format(Words.LeaveBot, key)
-	end
-	-- From the bench the sides are A and B; a duelist reads their own rounds first.
+	-- Someone who watches reads the sides as they are, with their names; a duelist reads their own first.
 	local own, theirs = scores.A, scores.B
 	if mine == "B" then
 		own, theirs = theirs, own
 	end
 	local round = string.format(Words.Round, read("Round"))
-	hud:setDuel(own, theirs, if mine then `{round}   {firstTo}` else `{Words.Bench}   {round}`)
+	if mine then
+		hud:setDuel(own, theirs, `{round}   {firstTo}   {read("Arena")}`)
+	else
+		hud:setDuel(own, theirs, `{read("NameA")}   {round}   {read("NameB")}`)
+	end
 
 	if phase == "ready" then
-		hud:setBanner(round, (readyLine and readyLine()) or string.format(Words.FirstTo, Config.WinRounds), HudConfig.Ink)
+		hud:setBanner(round, if mine then (readyLine and readyLine()) or firstTo else read("Arena"), HudConfig.Ink)
 	elseif phase == "fight" then
 		fightSince = os.clock()
 		hud:setBanner(Words.Fight, nil, HudConfig.Ink)
@@ -2219,50 +2733,121 @@ local function show()
 	end
 end
 
--- The view of someone with no body while a duel is on: down on the arena. Their own body takes it back.
+-- Finds the match the player is in or watches now, and listens to it.
+local function follow()
+	local id = player:GetAttribute("Match") or player:GetAttribute("Watch")
+	local found = if id then matches:FindFirstChild(tostring(id)) else nil
+	if found ~= state then
+		if heard then
+			heard:Disconnect()
+			heard = nil
+		end
+		state = found
+		if found then
+			heard = found.AttributeChanged:Connect(show)
+		end
+	end
+	show()
+end
+
+-- The others on the player's side of their match who are alive, and a mark over each one's head: a side
+-- knows its own through walls.
+local marked: { [Model]: BillboardGui } = {}
+local function mates(): { Humanoid }
+	local id, side = player:GetAttribute("Match"), player:GetAttribute("Team")
+	local alive: { Humanoid } = {}
+	local still: { [Model]: boolean } = {}
+	for _, other in Players:GetPlayers() do
+		local character = other.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local head = character and character:FindFirstChild("Head")
+		local mate = other ~= player and id ~= nil and other:GetAttribute("Match") == id and other:GetAttribute("Team") == side
+		if mate and character and humanoid and humanoid.Health > 0 and head and head:IsA("BasePart") then
+			table.insert(alive, humanoid)
+			still[character] = true
+			if not marked[character] then
+				local gui = Instance.new("BillboardGui")
+				gui.Name = "Mate"
+				gui.AlwaysOnTop = true
+				gui.Size = UDim2.fromOffset(200, 22)
+				gui.StudsOffsetWorldSpace = Vector3.new(0, 2.2, 0)
+				gui.Adornee = head
+				local name = Instance.new("TextLabel")
+				name.BackgroundTransparency = 1
+				name.Size = UDim2.fromScale(1, 1)
+				name.Font = HudConfig.Font
+				name.TextSize = HudConfig.Small
+				name.TextColor3 = HudConfig.Accent
+				name.TextStrokeColor3 = HudConfig.Shade
+				name.TextStrokeTransparency = 0.2
+				name.Text = other.DisplayName
+				name.Parent = gui
+				gui.Parent = head
+				marked[character] = gui
+			end
+		end
+	end
+	for character, gui in marked do
+		if not still[character] then
+			gui:Destroy()
+			marked[character] = nil
+		end
+	end
+	return alive
+end
+
+-- The view of someone who watches a match: down on its arena. Their own body takes it back. A duelist who
+-- is down sees through the eyes of someone on their side who is not.
 local function watch(camera: Camera)
-	local benched = phase ~= "practice" and player:GetAttribute("Team") == nil and player.Character == nil
-	if benched then
+	local view = read("View") :: CFrame?
+	local inMatch = player:GetAttribute("Team") ~= nil
+	local watching = state ~= nil and not inMatch and player.Character == nil
+	if watching and view then
 		camera.CameraType = Enum.CameraType.Scriptable
-		camera.CFrame = read("View")
+		camera.CFrame = view
 	elseif camera.CameraType == Enum.CameraType.Scriptable then
 		camera.CameraType = Enum.CameraType.Custom
 	end
+	local alive = mates()
+	local own = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	local subject = camera.CameraSubject
+	if inMatch and alive[1] and not (own and own.Health > 0) then
+		if not (subject and subject:IsA("Humanoid") and table.find(alive, subject)) then
+			camera.CameraSubject = alive[1]
+		end
+	elseif own and own.Health > 0 and subject ~= own and subject and subject:IsA("Humanoid") then
+		camera.CameraSubject = own
+	end
 end
 
--- Draws it again: what the line under a round's banner says has changed.
+-- Draws it again: what one of the lines says has changed.
 function RoundClient.refresh()
 	if hud then
 		show()
 	end
 end
 
--- `display` is the Hud that shows it. `line`, if given, says what stands under the banner while a round
--- is getting ready (the shop's keys); nil from it leaves the usual line.
-function RoundClient.start(display: any, camera: Camera, line: (() -> string?)?)
+-- `display` is the Hud that shows it. `lines` says what some of it reads: `ready`, under the banner while a
+-- round is getting ready (the shop's keys; nil from it leaves the usual line); `lobby`, at the top while the
+-- player is in no match.
+function RoundClient.start(display: any, camera: Camera, lines: { ready: (() -> string?)?, lobby: (() -> string)? })
 	hud = display
-	readyLine = line
-	state = Shared:WaitForChild("Round")
-	state.AttributeChanged:Connect(show)
-	player:GetAttributeChangedSignal("Team"):Connect(show)
-	show()
-
-	-- In practice the key asks for a duel against a bot; in one, it leaves it.
-	ContextActionService:BindAction("DuelBot", function(_, input)
-		if input == Enum.UserInputState.Begin then
-			local remote = Shared:WaitForChild("Remotes"):FindFirstChild("Duel")
-			if remote and remote:IsA("RemoteEvent") then
-				if phase == "practice" then
-					remote:FireServer("bot", true)
-				elseif read("Bot") then
-					remote:FireServer("bot", false)
-				end
-			end
-		end
-		return Enum.ContextActionResult.Pass
-	end, false, Config.BotKey)
+	readyLine, lobbyLine = lines.ready, lines.lobby
+	matches = Shared:WaitForChild("Matches")
+	matches.ChildAdded:Connect(follow)
+	matches.ChildRemoved:Connect(function()
+		-- The match is gone a moment before the player's attributes say so.
+		task.defer(follow)
+	end)
+	for _, name in { "Match", "Watch", "Team" } do
+		player:GetAttributeChangedSignal(name):Connect(follow)
+	end
+	follow()
 
 	RunService.Heartbeat:Connect(function()
+		if state and state.Parent == nil then
+			follow()
+		end
 		local seconds = left()
 		local text = if seconds and (phase == "ready" or phase == "fight") then minutes(seconds) else ""
 		if text ~= clockShown then
@@ -3143,15 +3728,208 @@ return {
 	RespawnSeconds = 3,
 }
 ]=] },
+	{ path = { "ReplicatedStorage", "DesertFps", "Lobby", "LobbyConfig" }, class = "ModuleScript", source = [=[
+--!strict
+-- The lobby: where everyone is who is not in a match, how a match is asked for, and how it reads. The server
+-- runs it (ServerStorage Lobby/Lobby); the client shows it (Client/LobbyClient). Times are seconds.
+-- The place itself, a caravan camp outside the town's south gate, is built by Lobby/LobbyBuilder from
+-- assets/buildings/lobby.py and LobbyPlace below.
+return {
+	-- The kinds of match. Size is players on a side. A mode with Bot is fought against bots, at once.
+	Modes = {
+		duel = { Title = "1 v 1", Size = 1 },
+		pairs = { Title = "2 v 2", Size = 2 },
+		bot = { Title = "DUEL A BOT", Size = 1, Bot = true },
+	},
+	-- The order they are listed in.
+	Order = { "duel", "pairs", "bot" },
+
+	-- A pad starts its match this long after both of its sides are full; stepping off stops it.
+	PadSeconds = 3,
+	-- A body counts as on a pad up to this many studs above it.
+	PadHeight = 7,
+	-- How often the pads and the lines are looked at.
+	Tick = 0.2,
+	-- How good the bot is for someone who has not said: a key of BotConfig.Skills. Choices lists them all.
+	BotSkill = "normal",
+	BotSkills = { "easy", "normal", "hard" },
+	-- A player's asking (the Duel remote) is heard this often at most.
+	AskInterval = 0.25,
+
+	-- Keys. Menu opens the lobby's menu. Watching a match: Next and Previous change which, Back returns.
+	Keys = {
+		Menu = Enum.KeyCode.M,
+		Next = Enum.KeyCode.E,
+		Previous = Enum.KeyCode.Q,
+		Back = Enum.KeyCode.X,
+	},
+
+	-- Where the lobby stands (Workspace.Lobby), for the builder: the north-west corner of its ground, at the
+	-- top of the sand, in studs; its -Z is north, towards the town wall. The gate of the town is at X -792.
+	Place = {
+		Folder = "Lobby",
+		Origin = CFrame.new(-852, 0.6, 196),
+		-- Its ground in cells of 8 studs (east, south), to match assets/buildings/lobby.py.
+		Columns = 15,
+		Rows = 10,
+	},
+
+	-- A name over every head in the lobby: how far it is seen, and how high over the head it floats.
+	Plate = { Distance = 90, Above = 2.6, Width = 220, Height = 54 },
+
+	-- What the screen says. %s is a key, a mode's title or a name; %d a number.
+	Words = {
+		Lobby = "LOBBY",
+		Hint = "STAND ON A PAD TO DUEL   %s  MENU",
+		Queued = "LOOKING FOR A MATCH: %s",
+		NoArena = "MATCHED. WAITING FOR A FREE ARENA",
+		Starts = "MATCH STARTS IN %d",
+		Watching = "WATCHING   %s  NEXT   %s  BACK TO THE LOBBY",
+		NothingOn = "NO MATCH IS BEING PLAYED",
+		Town = "PRACTICE IN THE TOWN (TEST)",
+		-- A pad's sign.
+		PadFree = "STEP ON TO PLAY",
+		PadWaiting = "%d / %d",
+		PadStarts = "STARTS IN %d",
+		PadNoArena = "WAITING FOR AN ARENA",
+		PadBot = "STEP ON TO DUEL A BOT",
+		-- The menu.
+		Menu = {
+			Play = "PLAY",
+			Watch = "WATCH",
+			Profile = "PROFILE",
+			Top = "TOP PLAYERS",
+			Find = "FIND A MATCH",
+			Cancel = "STOP LOOKING",
+			Skill = "BOT",
+			Forfeit = "GIVE UP THE MATCH",
+			Close = "%s closes",
+			NoMatches = "Nobody is fighting right now.",
+			Versus = "%s   %d : %d   %s",
+		},
+	},
+}
+]=] },
+	{ path = { "ReplicatedStorage", "DesertFps", "Profile", "ProfileConfig" }, class = "ModuleScript", source = [=[
+--!strict
+-- A player's record: what is kept of them between visits, and what a match does to it. The server keeps it
+-- (ServerStorage Profile/Profile); Profile/Progress works out a level and a rank from it on both sides.
+return {
+	-- Where it is saved (a data store), and the ordered store the list of top players is read from. Studio
+	-- uses stores of its own (StudioSuffix), so a test never touches a real record.
+	Store = "Profiles_v1",
+	Board = "Rating_v1",
+	StudioSuffix = "_studio",
+	-- A record is saved when its player leaves, when the server closes, and this often meanwhile.
+	Autosave = 120,
+	-- Reading or writing a store is tried this many times, this long apart.
+	Tries = 3,
+	TryGap = 2,
+
+	-- The rating everyone starts with, and how much one match between equals moves it (K). Only a match
+	-- between people moves it: a side with a bot on it counts for nothing but experience.
+	Rating = 1000,
+	K = 32,
+	-- A rank is a name for a stretch of ratings: At and above, up to the next.
+	Ranks = {
+		{ At = 0, Title = "Copper" },
+		{ At = 900, Title = "Bronze" },
+		{ At = 1000, Title = "Silver" },
+		{ At = 1100, Title = "Gold" },
+		{ At = 1250, Title = "Turquoise" },
+		{ At = 1400, Title = "Obsidian" },
+		{ At = 1600, Title = "Sun" },
+	},
+
+	-- Experience: for each round won, each kill, and the match's end. Against bots everything is worth Bot
+	-- of that.
+	Xp = { Round = 15, Kill = 10, Win = 120, Loss = 50, Draw = 60, Bot = 0.5 },
+	-- Level 1 to 2 takes First experience, and each level after that Step more than the one before.
+	Level = { First = 300, Step = 100 },
+
+	-- The list of top players: how many, and how often it is read again.
+	Top = 10,
+	TopEvery = 120,
+
+	-- What the screen says. %d is a number, %s a name.
+	Words = {
+		Level = "LEVEL %d",
+		Rating = "RATING %d",
+		Streak = "%d WINS IN A ROW",
+		Unsaved = "NOT SAVED: THE RECORD COULD NOT BE READ",
+		Summary = {
+			Won = "VICTORY",
+			Lost = "DEFEAT",
+			Drawn = "NO WINNER",
+			Rating = "RATING  %d  (%s)",
+			Xp = "+%d EXPERIENCE",
+			LevelUp = "LEVEL %d REACHED",
+			Streak = "%d WINS IN A ROW",
+			Unranked = "AGAINST A BOT: THE RATING DOES NOT MOVE",
+		},
+		Stats = {
+			{ "wins", "WINS" },
+			{ "losses", "LOSSES" },
+			{ "kills", "KILLS" },
+			{ "deaths", "DEATHS" },
+			{ "streak", "WINS IN A ROW" },
+			{ "best", "BEST RUN" },
+			{ "botWins", "BOTS BEATEN" },
+		},
+	},
+}
+]=] },
+	{ path = { "ReplicatedStorage", "DesertFps", "Profile", "Progress" }, class = "ModuleScript", source = [=[
+--!strict
+-- What a record's numbers mean: the level its experience makes, the rank its rating is, and how a match
+-- moves a rating. Used by the server (Profile/Profile) and by the screen (Client/LobbyClient).
+
+local Config = require(script.Parent.ProfileConfig)
+
+local Progress = {}
+
+-- The level that much experience makes, how far into it the player is, and how much the level takes.
+function Progress.level(xp: number): (number, number, number)
+	local level, need = 1, Config.Level.First
+	local left = math.max(0, xp)
+	while left >= need do
+		left -= need
+		level += 1
+		need += Config.Level.Step
+	end
+	return level, left, need
+end
+
+-- What a rating is called.
+function Progress.rank(rating: number): string
+	local title = Config.Ranks[1].Title
+	for _, rank in Config.Ranks do
+		if rating >= rank.At then
+			title = rank.Title
+		end
+	end
+	return title
+end
+
+-- How much a match moves a rating: `mine` and `theirs` are the two sides' ratings, `score` is 1 for a win,
+-- 0 for a loss and 0.5 for neither.
+function Progress.moved(mine: number, theirs: number, score: number): number
+	local expected = 1 / (1 + 10 ^ ((theirs - mine) / 400))
+	return math.round(Config.K * (score - expected))
+end
+
+return Progress
+]=] },
 	{ path = { "ReplicatedStorage", "DesertFps", "Rounds", "RoundConfig" }, class = "ModuleScript", source = [=[
 --!strict
--- A duel: who fights, how long a round is, where it is fought and how it reads. The server runs it
--- (ServerStorage Rounds/Rounds); the client shows it (Client/RoundClient). Times are seconds.
+-- A match: how long a round is, where it is fought and how it reads. The server runs it (ServerStorage
+-- Rounds/Rounds); the client shows it (Client/RoundClient). Who fights whom is the lobby's (Lobby/LobbyConfig).
+-- Times are seconds.
 return {
-	-- Players on a side. The plan has two spawn cells a side, for 2v2; only 1 has been played.
-	TeamSize = 1,
 	-- The first side to win this many rounds wins the match (the owner: "make it first to 7").
 	WinRounds = 7,
+	-- A match ends with no winner after this many rounds in a row that nobody won.
+	Draws = 3,
 
 	-- A round. Ready: both stand at their spawns and can look round and buy (Shop/ShopConfig), but not move,
 	-- shoot or throw; once both have said they are done buying it is cut short to its last Go seconds, the
@@ -3165,13 +3943,11 @@ return {
 	-- When the time is up the side with more health left wins the round; level on health, the side with more
 	-- armor; level on both, nobody (the owner agreed to "the player with more health winning").
 
-	-- Where it is fought: arenas of the town plan (plan/town.py ARENAS: market, teahouse, dyeworks, cistern,
-	-- courtyard), in this order. The duel stays in one for RoundsEach rounds and then moves to the next; a
-	-- new match carries on from where the last one stopped. Only the Market Square is listed: the others
-	-- close and spawn the same way (build/tests/test_rounds.luau stands a round in each) but nobody has
-	-- fought in them yet.
-	Arenas = { "market" },
-	RoundsEach = 2,
+	-- Where it is fought: arenas of the town plan (plan/town.py ARENAS). A match is played in one of them from
+	-- its first round to its last, picked by chance from those no other match overlaps. The Tea House and the
+	-- Cistern Hall share no ground, nor do the Courtyard House and the Dye Works, so two matches can go on at
+	-- once; the Market Square crosses all four, and is played only while nothing else is.
+	Arenas = { "teahouse", "cistern", "courtyard", "dyeworks", "market" },
 	-- The sides change ends every this many rounds, so each fights from both.
 	SwapEvery = 1,
 
@@ -3189,20 +3965,12 @@ return {
 	-- along at eye height (Eye studs above the street), inside the arena. Facing the middle of the arena put
 	-- the west side of the Market Square a stride from a house wall.
 	Facing = { Ways = 16, Eye = 5.5, Far = 200 },
-	-- Someone waiting for the next duel has no body and looks down on the arena from this high, this far
-	-- back from its middle (as a share of its shorter side).
+	-- Someone who watches a match has no body and looks down on the arena from this high, this far back from
+	-- its middle (as a share of its shorter side).
 	Bench = { Height = 90, Back = 0.9 },
 
-	-- The key that asks for a duel against a bot, in practice, and leaves one.
-	BotKey = Enum.KeyCode.P,
-
-	-- What the screen says. %d is the round's number, or the rounds to win; %s is a key.
+	-- What the screen says. %d is the round's number, or the rounds to win.
 	Words = {
-		Practice = "PRACTICE",
-		NoOpponent = "WAITING FOR AN OPPONENT",
-		DuelBot = "%s  DUEL A BOT",
-		LeaveBot = "%s  LEAVE",
-		Bench = "WAITING FOR THE NEXT DUEL",
 		Round = "ROUND %d",
 		FirstTo = "FIRST TO %d",
 		Fight = "FIGHT",
@@ -3219,6 +3987,7 @@ return {
 			time = "TIME UP: MORE HEALTH LEFT",
 			draw = "NOTHING BETWEEN YOU",
 			left = "OPPONENT LEFT",
+			called = "CALLED OFF",
 		},
 		-- The same, read by the side that lost the round, where it reads differently.
 		ReasonsLost = { time = "TIME UP: LESS HEALTH LEFT" },
@@ -4589,7 +5358,8 @@ local DestructionConfig = require(DesertFps.Destruction.DestructionConfig)
 local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local Combat = require(DesertFps.Combat.Combat)
-local Rounds = require(DesertFps.Rounds.Rounds)
+local Lobby = require(DesertFps.Lobby.Lobby)
+local Profile = require(DesertFps.Profile.Profile)
 local Shop = require(DesertFps.Shop.Shop)
 local TownConfig = require(DesertFps.Town.TownConfig)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
@@ -4599,6 +5369,7 @@ Combat.start()
 WeaponService.start()
 UtilityService.start()
 Shop.start()
+Profile.start()
 
 -- Buildings come down when what holds them up is destroyed.
 Structure.start(DevConfig.RebuildSeconds)
@@ -4622,6 +5393,7 @@ if DevConfig.TestHooks then
 	end
 	damage.Parent = DesertFps
 	Shop.testHook()
+	Profile.testHook()
 	UtilityService.testHook()
 	require(DesertFps.Bot.Bot).testHook()
 	-- The client makes its own hook when it sees this (WeaponClient).
@@ -4653,27 +5425,11 @@ local function onCharacter(character: Model)
 	character.DescendantAdded:Connect(group)
 end
 
-local function devSpawn(): SpawnLocation?
-	local node: Instance? = workspace
-	for _, name in DevConfig.SpawnPath or {} do
-		node = node and node:FindFirstChild(name)
-	end
-	return if node and node:IsA("SpawnLocation") then node else nil
-end
-
 local function onPlayer(player: Player)
-	local spawn = devSpawn()
-	if spawn then
-		player.RespawnLocation = spawn
-	end
 	player.CharacterAdded:Connect(onCharacter)
 	local character = player.Character
 	if character then
 		onCharacter(character)
-		if spawn then
-			-- Already spawned somewhere else before this script ran.
-			character:PivotTo(spawn.CFrame + Vector3.new(0, 4, 0))
-		end
 	end
 end
 Players.PlayerAdded:Connect(onPlayer)
@@ -4681,8 +5437,9 @@ for _, player in Players:GetPlayers() do
 	onPlayer(player)
 end
 
--- In practice a piece stands up again some time after it is completely destroyed (DevConfig.RebuildSeconds).
--- In a match it stays down until the round is over, and Rounds stands the whole town up at once.
+-- Practising in the town (a test, Lobby's "town"), a piece stands up again some time after it is completely
+-- destroyed (DevConfig.RebuildSeconds). In a match it stays down until the round is over, and Rounds stands
+-- that part of the town up at once.
 local function rebuild(model: Instance)
 	if not model:IsA("Model") then
 		return
@@ -4708,8 +5465,8 @@ for _, model in CollectionService:GetTagged(Breakable.Tag) do
 	rebuild(model)
 end
 
--- Last, once every player is given the practice spawn above: the duel, which gives out the bodies.
-Rounds.start(DevConfig)
+-- Last: the lobby, which gives out the bodies and starts the matches.
+Lobby.start(DevConfig)
 ]=] },
 	{ path = { "ServerStorage", "DesertFps", "Assets", "AssetIds" }, class = "ModuleScript", source = [=[
 --!strict
@@ -5119,7 +5876,9 @@ local Bot = {}
 Bot.__index = Bot
 
 -- What a round is to a bot: the arena's cells, who it fights, and where they start.
-export type Round = { rect: { number }, enemy: any, enemyHome: Vector3 }
+-- `state` is where the match says how far it has got (Rounds/Rounds lists its attributes).
+-- `enemies` is everyone on the other side; the bot fights the nearest of them who is alive (`enemy`).
+export type Round = { rect: { number }, enemy: any, enemies: { any }?, enemyHome: Vector3, state: Instance }
 -- Where it believes the enemy is, and since when. `known`: it saw, heard or was told; otherwise it is a guess
 -- (where they start, somewhere to look). `keep`: a guess is kept until then even when it is old, so that
 -- the bot gets there to check it.
@@ -5175,14 +5934,15 @@ local function clear(from: Vector3, to: Vector3, params: RaycastParams): boolean
 	return workspace:Raycast(from, to - from, params) == nil
 end
 
-function Bot.new(name: string?)
+-- `skill` is a key of BotConfig.Skills; left out, it is BotConfig.Skill.
+function Bot.new(name: string?, skill: string?)
 	local self = setmetatable({}, Bot)
 	self.Name = name or Config.Name
 	self.DisplayName = self.Name
 	self.Parent = Players -- it is "in the game" for as long as it exists
 	self.Character = nil :: Model?
 	self.attributes = {}
-	self.skill = (Config.Skills :: any)[Config.Skill]
+	self.skill = (Config.Skills :: any)[skill or Config.Skill] or (Config.Skills :: any)[Config.Skill]
 	self.random = Random.new()
 	self.round = nil :: Round?
 	self.nav = nil :: any
@@ -5254,7 +6014,7 @@ end
 
 local function buy(self: any)
 	local account = Shop.account(self)
-	if not (account and Shop.isOpen()) then
+	if not (account and Shop.isOpen(self)) then
 		return
 	end
 	-- Without a rifle and short of one: what would buy it next round, even after a loss, is kept, unless
@@ -5453,17 +6213,28 @@ end
 
 -- ---------------------------------------------------------------- thinking
 
-local roundState: Instance? = nil
-
 local function think(self: any)
 	local mind = self.mind
 	local now = os.clock()
 	local character, humanoid, root, head = bodyOf(self)
 	local round = self.round :: Round?
 	local held = WeaponService.held(self)
-	roundState = roundState or Shared:FindFirstChild("Round")
-	if not (character and humanoid and root and head and round and held and roundState) then
+	if not (character and humanoid and root and head and round and held) then
 		return
+	end
+	local roundState = round.state
+	if round.enemies and #round.enemies > 1 then
+		local nearest, nearestFar = nil, math.huge
+		for _, each in round.enemies do
+			local _, theirHumanoid, theirRoot = bodyOf(each)
+			if theirHumanoid and theirRoot then
+				local far = (theirRoot.Position - root.Position).Magnitude
+				if far < nearestFar then
+					nearest, nearestFar = each, far
+				end
+			end
+		end
+		round.enemy = nearest or round.enemy
 	end
 	local phase = roundState:GetAttribute("Phase")
 	local skill = self.skill
@@ -6553,8 +7324,8 @@ local function standLamp(piece: string, cf: CFrame, parent: Instance, shadows: b
 end
 
 -- Builds one building with its north-west corner at `origin` (its -Z is north). Returns the model and
--- how many of each piece went into it.
-function BuildingBuilder.build(name: string, origin: CFrame, parent: Instance?): (Model, { [string]: number })
+-- how many of each piece went into it. `solid`: nothing in it breaks (the lobby); every piece is dressing.
+function BuildingBuilder.build(name: string, origin: CFrame, parent: Instance?, solid: boolean?): (Model, { [string]: number })
 	local data = BuildingData[name]
 	assert(data, `no building recipe called "{name}"`)
 
@@ -6570,7 +7341,7 @@ function BuildingBuilder.build(name: string, origin: CFrame, parent: Instance?):
 		local cf = origin * CFrame.new(item.pos[1], item.pos[3], -item.pos[2]) * CFrame.Angles(0, math.rad(item.turn), 0)
 		if Config.Lamp.Pieces[piece] then
 			standLamp(piece, cf, lamps, item.shadow)
-		elseif BreakData[piece] then
+		elseif BreakData[piece] and not solid then
 			local tint = item.tint and Color3.fromRGB(item.tint[1], item.tint[2], item.tint[3])
 			local placed = Breakable.place(piece, cf, structure, tint)
 			if Config.NoShadow[piece] then
@@ -6719,7 +7490,7 @@ return {
 local HttpService = game:GetService("HttpService")
 
 return HttpService:JSONDecode([=[
-{"cistern":{"name":"cistern","title":"CisternHall","size":[64,56],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_b","pos":[60.0,-4.0,-0.49],"turn":270},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[36.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_a","pos":[60.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[60.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[36.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[60.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[60.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_b","pos":[4.0,-44.0,-0.49],"turn":90},{"piece":"paving_c","pos":[12.0,-44.0,-0.49],"turn":180},{"piece":"paving_tiles","pos":[20.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_c","pos":[60.0,-44.0,-0.49],"turn":0},{"piece":"paving_a","pos":[4.0,-52.0,-0.49],"turn":180},{"piece":"paving_b","pos":[12.0,-52.0,-0.49],"turn":270},{"piece":"paving_tiles","pos":[20.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_b","pos":[60.0,-52.0,-0.49],"turn":90},{"piece":"wall2_door","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[36.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[44.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[52.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[56.0,-4.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[56.0,-12.0,0.0],"turn":90},{"piece":"wall2_window","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[60.0,-16.0,0.0],"turn":180},{"piece":"wall2_door","pos":[64.0,-20.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-28.0,0.0],"turn":90},{"piece":"wall2_door","pos":[4.0,-40.0,0.0],"turn":0},{"piece":"wall2_door","pos":[0.0,-36.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-40.0,0.0],"turn":0},{"piece":"wall2_window","pos":[60.0,-40.0,0.0],"turn":0},{"piece":"wall2_window","pos":[64.0,-36.0,0.0],"turn":90},{"piece":"wall2_door","pos":[16.0,-44.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[56.0,-44.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[20.0,-56.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[16.0,-52.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[28.0,-56.0,0.0],"turn":0},{"piece":"wall2_door","pos":[36.0,-56.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[44.0,-56.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[52.0,-56.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[56.0,-52.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-56.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-56.0,0.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-52.0,11.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[36.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[44.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[52.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[56.0,-4.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-12.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[60.0,-16.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[64.0,-20.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-28.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-40.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-36.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-40.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[60.0,-40.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[64.0,-36.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[16.0,-44.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-44.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[20.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[16.0,-52.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[28.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[36.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[44.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[52.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[56.0,-52.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-56.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-56.0,12.0],"turn":0.0},{"piece":"well","pos":[28.0,-4.0,0.01],"turn":0.0},{"piece":"pillar","pos":[12.0,-12.0,0.01],"turn":0.0},{"piece":"pillar","pos":[44.0,-12.0,0.01],"turn":0.0},{"piece":"pillar","pos":[28.0,-20.0,0.01],"turn":0.0},{"piece":"pillar","pos":[12.0,-28.0,0.01],"turn":0.0},{"piece":"pillar","pos":[44.0,-28.0,0.01],"turn":0.0},{"piece":"pillar","pos":[36.0,-44.0,0.01],"turn":0.0},{"piece":"vat_indigo","pos":[4.0,-52.0,0.01],"turn":0.0},{"piece":"wall2_arcade","pos":[12.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[12.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[20.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[20.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[28.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[28.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[36.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[36.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[44.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[44.0,-24.0,0.0],"turn":0},{"piece":"sign_drop","pos":[25.0,0.5,9.6],"turn":180},{"piece":"spout","pos":[20.0,-0.5,0.01],"turn":0},{"piece":"spout","pos":[36.0,-0.5,0.01],"turn":0},{"piece":"pot_tall","pos":[9.5,-38.6,0.01],"turn":0},{"piece":"pot_round","pos":[12.0,-38.6,0.01],"turn":0},{"piece":"pot_tall","pos":[14.4,-38.6,0.01],"turn":0},{"piece":"counter","pos":[54.55,-52.0,0.01],"turn":-90},{"piece":"shelf","pos":[55.5,-52.0,5.4],"turn":-90},{"piece":"barrel","pos":[17.8,-50.6,0.01],"turn":0},{"piece":"barrel","pos":[17.8,-53.4,0.01],"turn":0},{"piece":"pot_round","pos":[26.8,-54.6,0.01],"turn":0},{"piece":"pot_tall","pos":[29.4,-54.6,0.01],"turn":0},{"piece":"lantern","pos":[12.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-20.0,10.4],"turn":0.0},{"piece":"lantern","pos":[36.0,-20.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-20.0,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-36.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-36.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-52.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-52.0,10.4],"turn":0.0},{"piece":"lantern_wall","pos":[0.6,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[55.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[-0.5,-39.4,8.6],"turn":-90},{"piece":"lantern_wall","pos":[39.4,-56.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[64.5,-16.6,8.6],"turn":90},{"piece":"banner","pos":[28.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[28.0,-56.5,9.7],"turn":0},{"piece":"vat_indigo","pos":[20.0,-20.0,12.06],"turn":0.0},{"piece":"vat_indigo","pos":[28.0,-20.0,12.06],"turn":0.0},{"piece":"vat_indigo","pos":[36.0,-20.0,12.06],"turn":0.0}]},"courtyard":{"name":"courtyard","title":"CourtyardHouse","size":[56,72],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-52.0,-0.49],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[36.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[44.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[52.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[56.0,-4.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0},{"piece":"wall2_door","pos":[28.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[36.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[56.0,-12.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[16.0,-20.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[40.0,-20.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[56.0,-20.0,0.0],"turn":90},{"piece":"wall2_window","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[16.0,-28.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[40.0,-28.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[56.0,-28.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[0.0,-36.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[16.0,-36.0,0.0],"turn":90},{"piece":"wall2_door","pos":[40.0,-36.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[56.0,-36.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-44.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[16.0,-44.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[40.0,-44.0,0.0],"turn":-90},{"piece":"wall2_window","pos":[56.0,-44.0,0.0],"turn":90},{"piece":"wall2_door","pos":[0.0,-52.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[16.0,-52.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[40.0,-52.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[56.0,-52.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-60.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[20.0,-56.0,0.0],"turn":180},{"piece":"wall2_door","pos":[28.0,-56.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[36.0,-56.0,0.0],"turn":180},{"piece":"wall2_door","pos":[56.0,-60.0,0.0],"turn":90},{"piece":"wall2_window","pos":[4.0,-72.0,0.0],"turn":0},{"piece":"wall2_window","pos":[0.0,-68.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-72.0,0.0],"turn":0},{"piece":"wall2_door","pos":[20.0,-72.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[28.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[36.0,-72.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[44.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[52.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[56.0,-68.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-48.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-56.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-56.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-56.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-72.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-72.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-72.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-72.0,0.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-68.0,11.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[36.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[20.0,-16.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[28.0,-16.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[36.0,-16.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-20.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-20.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-20.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-28.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-28.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-28.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-36.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-36.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-36.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-36.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-44.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-44.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-44.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-44.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-52.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-52.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-52.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-52.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-60.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[20.0,-56.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[28.0,-56.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[36.0,-56.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[56.0,-60.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-68.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[20.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[28.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[36.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[44.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[52.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[56.0,-68.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-48.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-56.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40.0,-56.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-56.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-72.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-72.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40.0,-72.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-72.0,12.0],"turn":0.0},{"piece":"wall2_upper_window","pos":[44.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[44.0,-0.0,24.0],"turn":180},{"piece":"wall2_upper","pos":[52.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[52.0,-0.0,24.0],"turn":180},{"piece":"wall2_upper_window","pos":[56.0,-4.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[56.0,-4.0,24.0],"turn":90},{"piece":"wall2_upper","pos":[56.0,-12.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[56.0,-12.0,24.0],"turn":90},{"piece":"wall2_upper_window","pos":[52.0,-16.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[52.0,-16.0,24.0],"turn":0},{"piece":"wall2_upper","pos":[44.0,-16.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[44.0,-16.0,24.0],"turn":0},{"piece":"wall2_upper","pos":[40.0,-4.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[40.0,-4.0,24.0],"turn":-90},{"piece":"wall2_upper_door","pos":[40.0,-12.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[40.0,-12.0,24.0],"turn":-90},{"piece":"corner2_upper","pos":[40,0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40,0,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[40,-16,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40,-16,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[56,0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56,0,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[56,-16,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56,-16,24.0],"turn":0.0},{"piece":"floor","pos":[52.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[52.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[44.0,-12.0,23.0],"turn":0.0},{"piece":"divan","pos":[54.3,-12.0,12.06],"turn":-90},{"piece":"rug","pos":[48.0,-8.0,12.06],"turn":0},{"piece":"tea_table","pos":[54.2,-1.8,12.06],"turn":0},{"piece":"pot_round","pos":[41.5,-1.5,12.06],"turn":0},{"piece":"lantern_wall","pos":[44.0,-15.5,20.6],"turn":180},{"piece":"divan","pos":[4.0,-1.7,0.01],"turn":0},{"piece":"divan","pos":[28.0,-1.7,0.01],"turn":0},{"piece":"divan","pos":[36.0,-1.7,0.01],"turn":0},{"piece":"divan","pos":[1.7,-12.0,0.01],"turn":90},{"piece":"tea_table","pos":[12.0,-1.8,0.01],"turn":20},{"piece":"vase","pos":[14.7,-1.2,0.01],"turn":0},{"piece":"rug","pos":[32,-6.6,0.01],"turn":0},{"piece":"rug","pos":[7,-10,0.01],"turn":90},{"piece":"shelf","pos":[20.0,-15.5,5.2],"turn":180},{"piece":"counter","pos":[54.55,-12.0,0.01],"turn":-90},{"piece":"shelf","pos":[55.5,-12.0,5.4],"turn":-90},{"piece":"shelf","pos":[44.0,-0.5,5.2],"turn":0},{"piece":"pot_tall","pos":[54.5,-1.5,0.01],"turn":0},{"piece":"barrel","pos":[41.8,-1.8,0.01],"turn":0},{"piece":"divan","pos":[1.7,-20.0,0.01],"turn":90},{"piece":"divan","pos":[1.7,-28.0,0.01],"turn":90},{"piece":"divan","pos":[1.7,-44.0,0.01],"turn":90},{"piece":"tea_table","pos":[1.8,-36.0,0.01],"turn":40},{"piece":"pot_round","pos":[1.4,-33.3,0.01],"turn":0},{"piece":"rug","pos":[6.6,-24,0.01],"turn":90},{"piece":"rug","pos":[6.6,-44,0.01],"turn":90},{"piece":"shelf","pos":[15.5,-28.0,5.2],"turn":-90},{"piece":"barrel","pos":[54.2,-25.8,0.01],"turn":0},{"piece":"barrel","pos":[54.2,-28.6,0.01],"turn":0},{"piece":"pot_tall","pos":[54.5,-31.0,0.01],"turn":0},{"piece":"shelf","pos":[55.5,-36.0,5.2],"turn":-90},{"piece":"pot_round","pos":[54.5,-35.0,0.01],"turn":0},{"piece":"vase","pos":[54.7,-37.4,0.01],"turn":0},{"piece":"counter","pos":[54.55,-52.0,0.01],"turn":-90},{"piece":"shelf","pos":[55.5,-52.0,5.4],"turn":-90},{"piece":"shelf","pos":[40.5,-28.0,5.2],"turn":90},{"piece":"rug","pos":[48,-36,0.01],"turn":90},{"piece":"divan","pos":[28.0,-70.3,0.01],"turn":180},{"piece":"divan","pos":[36.0,-70.3,0.01],"turn":180},{"piece":"divan","pos":[1.7,-68.0,0.01],"turn":90},{"piece":"divan","pos":[1.7,-60.0,0.01],"turn":90},{"piece":"tea_table","pos":[44.0,-70.2,0.01],"turn":15},{"piece":"tea_table","pos":[12.0,-70.2,0.01],"turn":55},{"piece":"pot_tall","pos":[54.5,-70.5,0.01],"turn":0},{"piece":"vase","pos":[52.4,-70.9,0.01],"turn":0},{"piece":"rug","pos":[32,-65.4,0.01],"turn":0},{"piece":"rug","pos":[7,-62,0.01],"turn":90},{"piece":"shelf","pos":[20.0,-56.5,5.2],"turn":0},{"piece":"pergola","pos":[28.0,-67.7,12.06],"turn":0.0},{"piece":"pergola","pos":[36.0,-67.7,12.06],"turn":0.0},{"piece":"rug","pos":[32,-67.5,12.06],"turn":0},{"piece":"lantern","pos":[12.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[36.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[4.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-28.0,10.4],"turn":0.0},{"piece":"lantern","pos":[4.0,-44.0,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-60.0,10.4],"turn":0.0},{"piece":"lantern","pos":[36.0,-68.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-60.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-44.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-28.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-12.0,10.4],"turn":0.0},{"piece":"tree","pos":[28.0,-28.0,0.01],"turn":0.0},{"piece":"well","pos":[28.0,-36.0,0.01],"turn":0.0},{"piece":"tree","pos":[20.0,-52.0,0.01],"turn":0.0},{"piece":"pot_tall","pos":[17.4,-17.4,0.01],"turn":0},{"piece":"pot_round","pos":[19.2,-17.2,0.01],"turn":0},{"piece":"vase","pos":[38.7,-17.3,0.01],"turn":0},{"piece":"pot_round","pos":[38.6,-54.6,0.01],"turn":0},{"piece":"pot_tall","pos":[36.8,-54.8,0.01],"turn":0},{"piece":"lantern_wall","pos":[20.0,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[36.0,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[20.0,-55.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[36.0,-55.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[16.5,-28.0,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-44.0,8.6],"turn":90},{"piece":"lantern_wall","pos":[39.5,-28.0,8.6],"turn":-90},{"piece":"lantern_wall","pos":[39.5,-44.0,8.6],"turn":-90},{"piece":"bougainvillea","pos":[36,-16.5,15.0],"turn":0},{"piece":"bougainvillea","pos":[16.5,-44,15.0],"turn":90},{"piece":"rack_saffron","pos":[12.0,-8.0,12.06],"turn":0},{"piece":"rack_red","pos":[20.0,-8.0,12.06],"turn":0},{"piece":"rack_plum","pos":[28.0,-8.0,12.06],"turn":0},{"piece":"tree","pos":[3.6,-20.0,12.06],"turn":0},{"piece":"tree","pos":[3.6,-52.0,12.06],"turn":0},{"piece":"pot_tall","pos":[1.4,-26.5,12.06],"turn":0},{"piece":"pot_round","pos":[1.4,-29.8,12.06],"turn":0},{"piece":"vase","pos":[1.4,-35.4,12.06],"turn":0},{"piece":"pot_round","pos":[1.4,-42.0,12.06],"turn":0},{"piece":"pot_tall","pos":[1.4,-45.2,12.06],"turn":0},{"piece":"tea_table","pos":[31.6,-68.0,12.06],"turn":0},{"piece":"divan","pos":[20.0,-70.1,12.06],"turn":180},{"piece":"divan","pos":[44.0,-70.1,12.06],"turn":180},{"piece":"sacks","pos":[52.0,-18.6,12.06],"turn":0},{"piece":"barrel","pos":[42.6,-17.8,12.06],"turn":0},{"piece":"barrel","pos":[45.3,-17.8,12.06],"turn":0},{"piece":"lantern_wall","pos":[39.5,-15.0,20.6],"turn":-90},{"piece":"lantern_wall","pos":[55.0,-16.5,20.6],"turn":0},{"piece":"lantern_wall","pos":[23.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[16.6,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[16.6,-72.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[23.4,-72.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[56.5,-16.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[56.5,-56.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[-0.5,-55.4,8.6],"turn":-90},{"piece":"banner","pos":[4.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[36.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[-0.5,-36.0,9.7],"turn":-90},{"piece":"banner","pos":[36.0,-72.5,9.7],"turn":0},{"piece":"banner","pos":[52.0,-72.5,9.7],"turn":0},{"piece":"banner","pos":[56.5,-36.0,9.7],"turn":90}]},"dyeworks":{"name":"dyeworks","title":"DyeWorks","size":[64,72],"placements":[{"piece":"paving_bricks","pos":[4.0,-4.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[12.0,-4.0,-0.49],"turn":90},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-4.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[4.0,-12.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[12.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[36.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-12.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[4.0,-20.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[12.0,-20.0,-0.49],"turn":270},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[36.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-20.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[4.0,-28.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[12.0,-28.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[20.0,-28.0,-0.49],"turn":270},{"piece":"paving_dyed","pos":[28.0,-28.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[36.0,-28.0,-0.49],"turn":90},{"piece":"paving_tiles","pos":[44.0,-28.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-28.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-28.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[4.0,-36.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[12.0,-36.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[20.0,-36.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[28.0,-36.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[36.0,-36.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-36.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-36.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-36.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[4.0,-44.0,-0.49],"turn":270},{"piece":"paving_dyed","pos":[12.0,-44.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[20.0,-44.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[28.0,-44.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[36.0,-44.0,-0.49],"turn":270},{"piece":"paving_tiles","pos":[44.0,-44.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-44.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-44.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[4.0,-52.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[12.0,-52.0,-0.49],"turn":270},{"piece":"paving_dyed","pos":[20.0,-52.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[28.0,-52.0,-0.49],"turn":90},{"piece":"paving_bricks","pos":[36.0,-52.0,-0.49],"turn":180},{"piece":"paving_tiles","pos":[44.0,-52.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-52.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-52.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[4.0,-60.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[12.0,-60.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[20.0,-60.0,-0.49],"turn":270},{"piece":"paving_dyed","pos":[28.0,-60.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[36.0,-60.0,-0.49],"turn":90},{"piece":"paving_tiles","pos":[44.0,-60.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-60.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-60.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[4.0,-68.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[12.0,-68.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[20.0,-68.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[28.0,-68.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[36.0,-68.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-68.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-68.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-68.0,-0.49],"turn":0},{"piece":"wall2_door","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[16.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[36.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[44.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[52.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[60.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[64.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-12.0,0.0],"turn":90},{"piece":"wall2_window","pos":[20.0,-24.0,0.0],"turn":0},{"piece":"wall2_window","pos":[16.0,-20.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[28.0,-24.0,0.0],"turn":0},{"piece":"wall2_door","pos":[36.0,-24.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[64.0,-20.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[40.0,-28.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-28.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[40.0,-36.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-36.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[40.0,-44.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[64.0,-44.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[40.0,-52.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[64.0,-52.0,0.0],"turn":90},{"piece":"wall2_door","pos":[40.0,-60.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-60.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[44.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[40.0,-68.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[52.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[60.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[64.0,-68.0,0.0],"turn":90},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[48.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-48.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-72.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-72.0,0.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-68.0,11.0],"turn":0.0},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[16.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[36.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[44.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[52.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[60.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[64.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[16.0,-12.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-12.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[20.0,-24.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[16.0,-20.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[28.0,-24.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[36.0,-24.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[64.0,-20.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-28.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-28.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-36.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-36.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-44.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-44.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-52.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-52.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[48.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,-48.0,12.0],"turn":0.0},{"piece":"wall2_upper","pos":[44.0,-56.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[44.0,-56.0,24.0],"turn":180},{"piece":"wall2_upper_door","pos":[52.0,-56.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[52.0,-56.0,24.0],"turn":180},{"piece":"wall2_upper","pos":[60.0,-56.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[60.0,-56.0,24.0],"turn":180},{"piece":"wall2_upper_window","pos":[44.0,-72.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[44.0,-72.0,24.0],"turn":0},{"piece":"wall2_upper","pos":[52.0,-72.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[52.0,-72.0,24.0],"turn":0},{"piece":"wall2_upper_window","pos":[60.0,-72.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[60.0,-72.0,24.0],"turn":0},{"piece":"wall2_upper","pos":[40.0,-60.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[40.0,-60.0,24.0],"turn":-90},{"piece":"wall2_upper_window","pos":[40.0,-68.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[40.0,-68.0,24.0],"turn":-90},{"piece":"wall2_upper_window","pos":[64.0,-60.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[64.0,-60.0,24.0],"turn":90},{"piece":"wall2_upper","pos":[64.0,-68.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[64.0,-68.0,24.0],"turn":90},{"piece":"corner2_upper","pos":[40,-56,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40,-56,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[40,-72,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40,-72,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[64,-56,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64,-56,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[64,-72,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64,-72,24.0],"turn":0.0},{"piece":"floor","pos":[52.0,-60.0,23.0],"turn":0.0},{"piece":"floor","pos":[60.0,-60.0,23.0],"turn":0.0},{"piece":"floor","pos":[52.0,-68.0,23.0],"turn":0.0},{"piece":"floor","pos":[60.0,-68.0,23.0],"turn":0.0},{"piece":"floor","pos":[44.0,-60.0,23.0],"turn":0.0},{"piece":"floor","pos":[44.0,-68.0,23.0],"turn":0.0},{"piece":"divan","pos":[52.0,-70.3,12.06],"turn":180},{"piece":"rug","pos":[52,-62.5,12.06],"turn":0},{"piece":"tea_table","pos":[62.2,-57.8,12.06],"turn":0},{"piece":"counter","pos":[41.45,-60.0,12.06],"turn":90},{"piece":"shelf","pos":[40.5,-60.0,17.4],"turn":90},{"piece":"lantern_wall","pos":[63.5,-68.0,20.6],"turn":-90},{"piece":"rack_saffron","pos":[4.0,-4.0,0.01],"turn":90},{"piece":"rack_plum","pos":[4.0,-12.0,0.01],"turn":90},{"piece":"bolts","pos":[36.0,-12.0,0.01],"turn":90},{"piece":"bolts","pos":[52.0,-20.0,0.01],"turn":0},{"piece":"bolts","pos":[4.0,-28.0,0.01],"turn":270},{"piece":"rack_red","pos":[28.0,-28.0,0.01],"turn":0},{"piece":"bolts","pos":[4.0,-36.0,0.01],"turn":0},{"piece":"vat","pos":[20.0,-36.0,0.01],"turn":0.0},{"piece":"counter","pos":[52.0,-36.0,0.01],"turn":90},{"piece":"bolts","pos":[4.0,-44.0,0.01],"turn":90},{"piece":"vat_indigo","pos":[12.0,-44.0,0.01],"turn":0.0},{"piece":"rack_saffron","pos":[36.0,-44.0,0.01],"turn":90},{"piece":"vat_saffron","pos":[12.0,-52.0,0.01],"turn":0.0},{"piece":"rack_plum","pos":[28.0,-52.0,0.01],"turn":0},{"piece":"rack_red","pos":[4.0,-60.0,0.01],"turn":90},{"piece":"sacks","pos":[20.0,-60.0,0.01],"turn":20},{"piece":"rack_saffron","pos":[4.0,-68.0,0.01],"turn":90},{"piece":"vat_plum","pos":[20.0,-68.0,0.01],"turn":0.0},{"piece":"shelf","pos":[28.0,-0.5,5.2],"turn":0},{"piece":"shelf","pos":[44.0,-0.5,5.2],"turn":0},{"piece":"barrel","pos":[50.6,-1.8,0.01],"turn":0},{"piece":"barrel","pos":[53.3,-1.8,0.01],"turn":0},{"piece":"counter","pos":[62.55,-12.0,0.01],"turn":-90},{"piece":"shelf","pos":[63.5,-12.0,5.4],"turn":-90},{"piece":"shelf","pos":[16.5,-12.0,5.2],"turn":90},{"piece":"pot_tall","pos":[17.5,-14.3,0.01],"turn":0},{"piece":"pot_round","pos":[17.5,-10.0,0.01],"turn":0},{"piece":"shelf","pos":[28.0,-23.5,5.2],"turn":180},{"piece":"vase","pos":[30.2,-22.7,0.01],"turn":0},{"piece":"pot_tall","pos":[62.5,-1.5,0.01],"turn":0},{"piece":"rug","pos":[28.0,-12.0,0.01],"turn":0},{"piece":"shelf","pos":[40.5,-36.0,5.2],"turn":90},{"piece":"shelf","pos":[40.5,-52.0,5.2],"turn":90},{"piece":"barrel","pos":[62.2,-25.8,0.01],"turn":0},{"piece":"barrel","pos":[62.2,-28.8,0.01],"turn":0},{"piece":"pot_round","pos":[62.5,-42.4,0.01],"turn":0},{"piece":"vase","pos":[62.7,-45.2,0.01],"turn":0},{"piece":"counter","pos":[62.55,-68.0,0.01],"turn":-90},{"piece":"shelf","pos":[63.5,-68.0,5.4],"turn":-90},{"piece":"barrel","pos":[41.8,-70.2,0.01],"turn":0},{"piece":"pot_tall","pos":[62.5,-57.7,0.01],"turn":0},{"piece":"rug","pos":[52.0,-44.0,0.01],"turn":90},{"piece":"lantern","pos":[28.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[60.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-20.0,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-28.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-44.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-52.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-68.0,10.4],"turn":0.0},{"piece":"lantern","pos":[60.0,-68.0,10.4],"turn":0.0},{"piece":"sign_dye","pos":[28.0,-24.5,6.2],"turn":0},{"piece":"sign_dye","pos":[44.0,0.5,6.2],"turn":180},{"piece":"awning","pos":[39.5,-36.0,6.0],"turn":-90},{"piece":"awning","pos":[39.5,-52.0,6.0],"turn":-90},{"piece":"lantern_wall","pos":[16.6,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[15.5,-0.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[64.5,-48.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[55.4,-72.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[39.4,-24.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[39.5,-63.4,8.6],"turn":-90},{"piece":"banner","pos":[28.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[44.0,-72.5,9.7],"turn":0},{"piece":"rack_plum","pos":[28.0,-3.4,12.06],"turn":0},{"piece":"rack_saffron","pos":[36.0,-3.4,12.06],"turn":0},{"piece":"rack_red","pos":[44.0,-3.4,12.06],"turn":0},{"piece":"rack_red","pos":[28.0,-20.6,12.06],"turn":0},{"piece":"rack_plum","pos":[36.0,-20.6,12.06],"turn":0},{"piece":"rack_saffron","pos":[44.0,-20.6,12.06],"turn":0},{"piece":"bolts","pos":[44.0,-52.6,12.06],"turn":0},{"piece":"bolts","pos":[60.0,-52.6,12.06],"turn":90},{"piece":"lantern_wall","pos":[49.0,-55.5,20.6],"turn":180},{"piece":"bougainvillea","pos":[28,-24.5,15.0],"turn":0}]},"guardhouse":{"name":"guardhouse","title":"GuardHouse","size":[24.0,24.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"wall2_window","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[24.0,-4.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90},{"piece":"wall2_door","pos":[4.0,-24.0,0.0],"turn":0},{"piece":"wall2_door","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-24.0,0.0],"turn":0},{"piece":"wall2_window","pos":[20.0,-24.0,0.0],"turn":0},{"piece":"wall2_window","pos":[24.0,-20.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-24.0,0.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"parapet_crenel","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[24.0,-4.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[24.0,-12.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[4.0,-24.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[12.0,-24.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[20.0,-24.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[24.0,-20.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-24.0,12.0],"turn":0.0},{"piece":"counter","pos":[12.0,-1.45,0.01],"turn":0},{"piece":"shelf","pos":[12.0,-0.5,5.4],"turn":0},{"piece":"divan","pos":[22.3,-12.0,0.01],"turn":-90},{"piece":"divan","pos":[1.7,-12.0,0.01],"turn":90},{"piece":"crate","pos":[10.4,-21.7,0.01],"turn":180},{"piece":"barrel","pos":[13.8,-21.9,0.01],"turn":180},{"piece":"pot_tall","pos":[1.6,-1.6,0.01],"turn":0},{"piece":"pot_round","pos":[22.4,-22.4,0.01],"turn":0},{"piece":"rug","pos":[12.0,-12.0,0.01],"turn":0},{"piece":"lantern","pos":[4.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-20.0,10.4],"turn":0.0},{"piece":"lantern_wall","pos":[23.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[24.5,-0.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[-0.5,-23.4,8.6],"turn":-90},{"piece":"lantern_wall","pos":[0.6,-24.5,8.6],"turn":0},{"piece":"banner","pos":[12.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[24.5,-12.0,9.7],"turn":90},{"piece":"pergola","pos":[12.0,-12.0,12.06],"turn":0.0},{"piece":"rug","pos":[12.0,-12.0,12.06],"turn":0.0},{"piece":"crate","pos":[5.6,-2.4,12.06],"turn":0},{"piece":"barrel","pos":[2.3,-2.2,12.06],"turn":0},{"piece":"stack_crates","pos":[20.0,-21.3,12.06],"turn":180},{"piece":"divan","pos":[2.1,-20.0,12.06],"turn":90}]},"house_01_09":{"name":"house_01_09","title":"CharcoalShed","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"barrel","pos":[-2.05,-2.5,0.01],"turn":-90},{"piece":"barrel","pos":[-2.05,-5.3,0.01],"turn":-90},{"piece":"crate","pos":[-2.25,-10.7,0.01],"turn":-90},{"piece":"barrel","pos":[-2.05,-13.9,0.01],"turn":-90},{"piece":"stack_crates","pos":[2.7,-4.0,12.06],"turn":90},{"piece":"barrel","pos":[13.8,-5.45,12.06],"turn":-90},{"piece":"barrel","pos":[13.8,-2.55,12.06],"turn":-90},{"piece":"sacks","pos":[12.0,-13.1,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.1,-6.0,0.01],"turn":90}]},"house_01_18":{"name":"house_01_18","title":"TeaMerchantsHouse","size":[32.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[32.0,-4.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[32.0,-12.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[20.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[28.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"door2_teal","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[32.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"wall2_upper_shutter","pos":[32.0,-4.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_upper_window","pos":[32.0,-12.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_upper_shutter","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_upper","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_upper_shutter","pos":[20.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_upper_window","pos":[28.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"lantern","pos":[28.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[28.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2_upper","pos":[32.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[32.0,-4.0,24.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[32.0,-12.0,24.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[4.0,-16.0,24.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[12.0,-16.0,24.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[20.0,-16.0,24.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[28.0,-16.0,24.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[32.0,-16.0,24.0],"turn":0.0,"tint":[255,238,208]},{"piece":"sign_tea","pos":[15.0,-16.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"bougainvillea","pos":[32.5,-4.0,27.0],"turn":90},{"piece":"potted_plant","pos":[8.9,-17.6,0.01],"turn":0},{"piece":"potted_plant","pos":[15.1,-17.6,0.01],"turn":0},{"piece":"divan","pos":[33.95,-4.0,0.01],"turn":90},{"piece":"pergola","pos":[4.5,-4.0,24.06],"turn":0},{"piece":"rug","pos":[4.5,-4.0,24.06],"turn":0},{"piece":"tea_table","pos":[4.9,-4.3,24.06],"turn":25},{"piece":"rug","pos":[20.0,-4.0,24.06],"turn":0},{"piece":"vase","pos":[22.4,-1.6,24.06],"turn":0},{"piece":"pot_tall","pos":[2.1,-10.1,24.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,24.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,24.06],"turn":90},{"piece":"potted_plant","pos":[9.8,-14.1,24.06],"turn":180},{"piece":"potted_plant","pos":[14.0,-14.1,24.06],"turn":180},{"piece":"divan","pos":[20.0,-13.9,24.06],"turn":180},{"piece":"rug","pos":[28.0,-12.0,24.06],"turn":90},{"piece":"vase","pos":[25.6,-9.6,24.06],"turn":0},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[1.9,-4.0,0.01],"turn":90}]},"house_03_30":{"name":"house_03_30","title":"ClayStore","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"pot_tall","pos":[-1.9,-2.4,0.01],"turn":-90},{"piece":"pot_tall","pos":[-1.9,-5.5,0.01],"turn":-90},{"piece":"pot_rack","pos":[4.0,-1.8,12.06],"turn":0},{"piece":"pot_tall","pos":[13.9,-5.9,12.06],"turn":-90},{"piece":"pot_round","pos":[13.9,-3.4,12.06],"turn":-90},{"piece":"vase","pos":[14.3,-1.4,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_04_03":{"name":"house_04_03","title":"Watchtower","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,35.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,35.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,35.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,35.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper_window","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,24.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[12.0,-0.0,24.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[16.0,-4.0,24.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[16.0,-12.0,24.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-16.0,24.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[12.0,-16.0,24.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_upper_window","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[250,242,218]},{"piece":"lantern","pos":[4.0,-12.0,34.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[16.0,-16.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-0.0,36.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[12.0,-0.0,36.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[16.0,-4.0,36.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[16.0,-12.0,36.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-16.0,36.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[12.0,-16.0,36.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-4.0,36.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-12.0,36.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,36.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,0.0,36.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-16.0,36.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-16.0,36.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"banner","pos":[4.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[4.0,-16.5,9.7],"turn":0},{"piece":"banner","pos":[12.0,-16.5,33.7],"turn":0},{"piece":"crate","pos":[5.6,-2.4,36.06],"turn":0},{"piece":"barrel","pos":[2.3,-2.2,36.06],"turn":0},{"piece":"barrel","pos":[13.45,-2.2,36.06],"turn":0},{"piece":"barrel","pos":[10.55,-2.2,36.06],"turn":0},{"piece":"stack_crates","pos":[2.7,-12.0,36.06],"turn":90},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":10},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_04_06":{"name":"house_04_06","title":"Barracks","size":[32.0,32.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-28.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-28.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[32.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[32.0,-12.0,0.0],"turn":90},{"piece":"wall2_door","pos":[32.0,-20.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[32.0,-28.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"wall2_door","pos":[20.0,-32.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[28.0,-32.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[16.0,-20.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[16.0,-28.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[20.0,-32.0,0.0],"turn":0},{"piece":"door2_wood","pos":[32.0,-20.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-32.0,0.0],"turn":0.0},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper_shutter","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper","pos":[32.0,-4.0,12.0],"turn":90},{"piece":"wall2_upper_shutter","pos":[32.0,-12.0,12.0],"turn":90},{"piece":"wall2_upper","pos":[32.0,-20.0,12.0],"turn":90},{"piece":"wall2_upper_shutter","pos":[32.0,-28.0,12.0],"turn":90},{"piece":"wall2_upper","pos":[4.0,-16.0,12.0],"turn":0},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0},{"piece":"wall2_upper","pos":[20.0,-32.0,12.0],"turn":0},{"piece":"wall2_upper_window","pos":[28.0,-32.0,12.0],"turn":0},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"wall2_upper","pos":[16.0,-20.0,12.0],"turn":-90},{"piece":"wall2_upper_shutter","pos":[16.0,-28.0,12.0],"turn":-90},{"piece":"lantern","pos":[28.0,-28.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[32.0,0.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[16.0,-32.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[32.0,-32.0,12.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180},{"piece":"parapet_plain","pos":[20.0,-0.0,24.0],"turn":180},{"piece":"parapet_plain","pos":[28.0,-0.0,24.0],"turn":180},{"piece":"parapet_plain","pos":[32.0,-4.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[32.0,-12.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[32.0,-20.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[32.0,-28.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-16.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[12.0,-16.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[20.0,-32.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[28.0,-32.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[16.0,-20.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[16.0,-28.0,24.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,0.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-16.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-32.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,-32.0,24.0],"turn":0.0},{"piece":"lantern_wall","pos":[16.6,-32.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[23.4,-32.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[32.5,-16.6,8.6],"turn":90},{"piece":"banner","pos":[20.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[12.0,-16.5,9.7],"turn":0},{"piece":"banner","pos":[-0.5,-4.0,21.7],"turn":-90},{"piece":"divan","pos":[14.05,-20.0,0.01],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,24.06],"turn":0},{"piece":"vase","pos":[6.4,-6.4,24.06],"turn":0},{"piece":"divan","pos":[12.0,-2.1,24.06],"turn":0},{"piece":"rug","pos":[28.0,-4.0,24.06],"turn":0},{"piece":"vase","pos":[25.6,-6.4,24.06],"turn":0},{"piece":"pot_tall","pos":[2.1,-10.1,24.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,24.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,24.06],"turn":90},{"piece":"rug","pos":[28.0,-12.0,24.06],"turn":90},{"piece":"vase","pos":[25.6,-9.6,24.06],"turn":0},{"piece":"vase","pos":[17.7,-17.7,24.06],"turn":90},{"piece":"vase","pos":[17.7,-19.6,24.06],"turn":90},{"piece":"vase","pos":[17.7,-21.8,24.06],"turn":90},{"piece":"rug","pos":[20.0,-28.0,24.06],"turn":90},{"piece":"vase","pos":[22.4,-25.6,24.06],"turn":0},{"piece":"divan","pos":[28.0,-29.9,24.06],"turn":180},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":10},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_04_16":{"name":"house_04_16","title":"TeaStore","size":[40.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[28.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[36.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[40.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[28.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[36.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_door","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[40.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[32.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[40.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"awning","pos":[-0.5,-4.0,6.0],"turn":-90},{"piece":"awning","pos":[28.0,0.5,6.0],"turn":180},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[20.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[28.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[36.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[40.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[24.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[28.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[36.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[20.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[40.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[24.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[40.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[0.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[7.4,-16.5,8.6],"turn":0},{"piece":"baskets","pos":[4.7,1.4,0.01],"turn":180},{"piece":"vase","pos":[1.4,1.5,0.01],"turn":180},{"piece":"crate","pos":[-2.25,-2.7,0.01],"turn":-90},{"piece":"barrel","pos":[-2.05,-5.9,0.01],"turn":-90},{"piece":"vase","pos":[17.6,-17.5,0.01],"turn":0},{"piece":"vase","pos":[19.5,-17.5,0.01],"turn":0},{"piece":"vase","pos":[21.7,-17.5,0.01],"turn":0},{"piece":"rug","pos":[12.0,-4.0,12.06],"turn":0},{"piece":"baskets","pos":[12.0,-3.6,12.13],"turn":0},{"piece":"baskets","pos":[20.6,-1.5,12.06],"turn":0},{"piece":"vase","pos":[17.4,-1.7,12.06],"turn":0},{"piece":"sacks","pos":[28.0,-5.1,12.06],"turn":180},{"piece":"rug","pos":[36.0,-4.0,12.06],"turn":90},{"piece":"baskets","pos":[36.0,-3.6,12.13],"turn":90},{"piece":"vase","pos":[1.7,-9.7,12.06],"turn":90},{"piece":"vase","pos":[1.7,-11.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-13.8,12.06],"turn":90},{"piece":"baskets","pos":[22.5,-12.6,12.06],"turn":-90},{"piece":"vase","pos":[22.3,-9.4,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_04_22":{"name":"house_04_22","title":"Inn","size":[24.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[24.0,-4.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[4.0,-8.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[8.0,-12.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"door2_teal","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[20.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_upper_window","pos":[24.0,-4.0,12.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[24.0,-12.0,12.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[20.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_upper_window","pos":[8.0,-4.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[8.0,-12.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"lantern","pos":[20.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2_upper","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2_upper","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2_upper","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[4.0,-8.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[12.0,-0.0,24.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[20.0,-0.0,24.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[24.0,-4.0,24.0],"turn":90,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[24.0,-12.0,24.0],"turn":90,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[12.0,-16.0,24.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[20.0,-16.0,24.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[8.0,-4.0,24.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[8.0,-12.0,24.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[8.0,0.0,24.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[24.0,0.0,24.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[8.0,-16.0,24.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[24.0,-16.0,24.0],"turn":0.0,"tint":[255,228,232]},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"banner","pos":[20.0,0.5,9.7],"turn":180},{"piece":"bougainvillea","pos":[12.0,-16.5,27.0],"turn":0},{"piece":"divan","pos":[6.05,-12.0,0.01],"turn":-90},{"piece":"potted_plant","pos":[8.9,-17.6,0.01],"turn":0},{"piece":"potted_plant","pos":[15.1,-17.6,0.01],"turn":0},{"piece":"divan","pos":[4.0,-2.1,12.06],"turn":0},{"piece":"tree","pos":[19.7,-4.3,24.06],"turn":90},{"piece":"potted_plant","pos":[9.8,-14.1,24.06],"turn":180},{"piece":"potted_plant","pos":[14.0,-14.1,24.06],"turn":180},{"piece":"pot_tall","pos":[21.9,-13.9,24.06],"turn":-90},{"piece":"pot_round","pos":[21.9,-11.4,24.06],"turn":-90},{"piece":"vase","pos":[22.3,-9.4,24.06],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_04_34":{"name":"house_04_34","title":"MasterPotter","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_shutter","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_upper_window","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_upper","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_upper_shutter","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_upper","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[16.0,-4.0,24.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[16.0,-12.0,24.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-16.0,24.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[12.0,-16.0,24.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,-16.0,24.0],"turn":0.0,"tint":[250,228,190]},{"piece":"sign_pot","pos":[-0.5,-15.0,9.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"pot_tall","pos":[2.1,-17.9,0.01],"turn":0},{"piece":"pot_round","pos":[4.7,-17.95,0.01],"turn":0},{"piece":"vase","pos":[6.6,-17.5,0.01],"turn":0},{"piece":"pot_rack","pos":[12.0,1.65,0.01],"turn":180},{"piece":"pot_rack","pos":[4.0,-1.8,24.06],"turn":0},{"piece":"pot_tall","pos":[13.9,-2.1,24.06],"turn":0},{"piece":"pot_round","pos":[11.4,-2.1,24.06],"turn":0},{"piece":"vase","pos":[9.4,-1.7,24.06],"turn":0},{"piece":"pot_tall","pos":[2.5,-13.9,24.06],"turn":180},{"piece":"pot_tall","pos":[5.5,-13.9,24.06],"turn":180},{"piece":"pot_rack","pos":[4.0,-1.7,0.01],"turn":0},{"piece":"pot_tall","pos":[3.0,-5.6,0.01],"turn":0}]},"house_05_11":{"name":"house_05_11","title":"WatchmansHouse","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"door2_teal","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"potted_plant","pos":[9.6,-15.1,0.01],"turn":90},{"piece":"potted_plant","pos":[9.6,-8.9,0.01],"turn":90},{"piece":"tree","pos":[4.0,-4.3,12.06],"turn":180},{"piece":"potted_plant","pos":[1.8,-14.1,12.06],"turn":180},{"piece":"potted_plant","pos":[6.0,-14.1,12.06],"turn":180},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_06_38":{"name":"house_06_38","title":"GlazeStore","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-15.4,8.6],"turn":-90},{"piece":"pot_tall","pos":[2.4,-17.9,0.01],"turn":0},{"piece":"pot_tall","pos":[5.5,-17.9,0.01],"turn":0},{"piece":"barrel","pos":[2.2,-2.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-5.45,12.06],"turn":90},{"piece":"baskets","pos":[1.5,-11.4,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_07_03":{"name":"house_07_03","title":"Quartermaster","size":[24.0,24.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[24.0,-20.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-24.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_door","pos":[12.0,-24.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[20.0,-24.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[12.0,-24.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,-24.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[20.0,-16.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[24.0,-20.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-24.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[12.0,-24.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[20.0,-24.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-24.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[24.0,-24.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[8.6,-24.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-24.5,8.6],"turn":0},{"piece":"crate","pos":[18.25,-13.3,0.01],"turn":90},{"piece":"barrel","pos":[18.05,-10.1,0.01],"turn":90},{"piece":"barrel","pos":[26.05,-21.5,0.01],"turn":90},{"piece":"barrel","pos":[26.05,-18.7,0.01],"turn":90},{"piece":"pot_tall","pos":[13.9,-13.9,12.06],"turn":-90},{"piece":"pot_round","pos":[13.9,-11.4,12.06],"turn":-90},{"piece":"vase","pos":[14.3,-9.4,12.06],"turn":-90},{"piece":"barrel","pos":[2.2,-18.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-21.45,12.06],"turn":90},{"piece":"pot_tall","pos":[10.1,-21.9,12.06],"turn":180},{"piece":"pot_round","pos":[12.6,-21.9,12.06],"turn":180},{"piece":"vase","pos":[14.6,-22.3,12.06],"turn":180},{"piece":"crate","pos":[21.6,-21.6,12.06],"turn":-90},{"piece":"barrel","pos":[21.8,-18.3,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_07_14":{"name":"house_07_14","title":"ScribesHouse","size":[8.0,24.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,23.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[8.0,-20.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[4.0,-24.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"door2_teal","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,-24.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"wall2_upper_window","pos":[4.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[8.0,-4.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[8.0,-12.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[8.0,-20.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper_window","pos":[4.0,-24.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"lantern","pos":[4.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-20.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[0.0,-24.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[8.0,-24.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-4.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-12.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-20.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-24.0,24.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-20.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[8.0,0.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,-24.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[8.0,-24.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"divan","pos":[-1.95,-4.0,0.01],"turn":-90},{"piece":"tree","pos":[4.0,-4.3,24.06],"turn":0},{"piece":"potted_plant","pos":[6.1,-14.2,24.06],"turn":-90},{"piece":"potted_plant","pos":[6.1,-10.0,24.06],"turn":-90},{"piece":"pot_tall","pos":[2.1,-21.9,24.06],"turn":180},{"piece":"pot_round","pos":[4.6,-21.9,24.06],"turn":180},{"piece":"vase","pos":[6.6,-22.3,24.06],"turn":180},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_08_01":{"name":"house_08_01","title":"OilStore","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"pot_tall","pos":[2.4,-17.9,0.01],"turn":0},{"piece":"pot_tall","pos":[5.5,-17.9,0.01],"turn":0},{"piece":"vat_indigo","pos":[3.65,-4.35,12.06],"turn":0},{"piece":"barrel","pos":[2.55,-13.8,12.06],"turn":180},{"piece":"barrel","pos":[5.45,-13.8,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_08_23":{"name":"house_08_23","title":"Bakery","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[16.0,-12.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"door2_wood","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"awning","pos":[12.0,0.5,6.0],"turn":180},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"sign_bread","pos":[15.0,-16.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"baskets","pos":[12.7,1.4,0.01],"turn":180},{"piece":"vase","pos":[9.4,1.5,0.01],"turn":180},{"piece":"vase","pos":[-1.5,-9.6,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-11.5,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-13.7,0.01],"turn":-90},{"piece":"barrel","pos":[2.2,-2.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-5.45,12.06],"turn":90},{"piece":"baskets","pos":[1.5,-11.4,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"pot_tall","pos":[10.5,-13.9,12.06],"turn":180},{"piece":"pot_tall","pos":[13.5,-13.9,12.06],"turn":180},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_08_33":{"name":"house_08_33","title":"DryingLoft","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"pot_tall","pos":[17.9,-13.9,0.01],"turn":90},{"piece":"pot_round","pos":[17.95,-11.3,0.01],"turn":90},{"piece":"vase","pos":[17.5,-9.4,0.01],"turn":90},{"piece":"vase","pos":[1.6,-17.5,0.01],"turn":0},{"piece":"vase","pos":[3.5,-17.5,0.01],"turn":0},{"piece":"vase","pos":[5.7,-17.5,0.01],"turn":0},{"piece":"pot_rack","pos":[4.0,-1.8,12.06],"turn":0},{"piece":"pot_tall","pos":[2.1,-10.1,12.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"pot_tall","pos":[13.9,-13.5,12.06],"turn":-90},{"piece":"pot_tall","pos":[13.9,-10.5,12.06],"turn":-90},{"piece":"pot_rack","pos":[4.0,-1.7,0.01],"turn":0},{"piece":"pot_tall","pos":[3.0,-5.6,0.01],"turn":0}]},"house_09_09":{"name":"house_09_09","title":"CaptainsHouse","size":[24.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[24.0,-4.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"door2_teal","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[20.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[24.0,-4.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[24.0,-12.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[4.0,-16.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[12.0,-16.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[20.0,-16.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"lantern","pos":[20.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[4.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[12.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[20.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[24.0,-4.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[24.0,-12.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[4.0,-16.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[12.0,-16.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[20.0,-16.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[24.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[24.0,-16.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"banner","pos":[20.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[20.0,0.5,21.7],"turn":180},{"piece":"potted_plant","pos":[8.9,-17.6,0.01],"turn":0},{"piece":"potted_plant","pos":[15.1,-17.6,0.01],"turn":0},{"piece":"pergola","pos":[12.0,-4.5,24.06],"turn":0},{"piece":"rug","pos":[12.0,-4.5,24.06],"turn":0},{"piece":"tea_table","pos":[12.4,-4.8,24.06],"turn":25},{"piece":"divan","pos":[21.9,-4.0,24.06],"turn":-90},{"piece":"pot_tall","pos":[10.1,-13.9,24.06],"turn":180},{"piece":"pot_round","pos":[12.6,-13.9,24.06],"turn":180},{"piece":"vase","pos":[14.6,-14.3,24.06],"turn":180},{"piece":"potted_plant","pos":[17.8,-14.1,24.06],"turn":180},{"piece":"potted_plant","pos":[22.0,-14.1,24.06],"turn":180},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_09_28":{"name":"house_09_28","title":"PottersGuild","size":[16.0,40.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-36.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-36.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[16.0,-4.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_door","pos":[16.0,-20.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[8.0,-28.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[8.0,-36.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[12.0,-24.0,0.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[4.0,-40.0,0.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_door","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[0.0,-28.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-36.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"door2_wood","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[16.0,-20.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,-24.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,-24.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-32.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,-32.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-40.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,-40.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"awning","pos":[16.5,-4.0,6.0],"turn":90},{"piece":"awning","pos":[-0.5,-28.0,6.0],"turn":-90},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_upper_window","pos":[16.0,-4.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_upper_shutter","pos":[16.0,-12.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_upper","pos":[16.0,-20.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_upper_shutter","pos":[4.0,-24.0,12.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_upper","pos":[12.0,-24.0,12.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_upper_window","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_upper_shutter","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2_upper","pos":[0.0,-24.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2_upper","pos":[16.0,-24.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[8.0,-28.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[8.0,-36.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-40.0,12.0],"turn":0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-36.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,-40.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[8.0,-40.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[16.0,-4.0,24.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[16.0,-12.0,24.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[16.0,-20.0,24.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-24.0,24.0],"turn":0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[12.0,-24.0,24.0],"turn":0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-20.0,24.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,-24.0,24.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[16.0,-24.0,24.0],"turn":0.0,"tint":[240,206,190]},{"piece":"sign_pot","pos":[-0.5,-23.0,9.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-16.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[16.5,-16.6,8.6],"turn":90},{"piece":"pot_tall","pos":[9.9,-37.9,0.01],"turn":90},{"piece":"pot_round","pos":[9.95,-35.3,0.01],"turn":90},{"piece":"vase","pos":[9.5,-33.4,0.01],"turn":90},{"piece":"pot_rack","pos":[17.65,-12.0,0.01],"turn":90},{"piece":"pot_tall","pos":[9.9,-29.6,0.01],"turn":90},{"piece":"pot_tall","pos":[9.9,-26.5,0.01],"turn":90},{"piece":"pot_rack","pos":[1.8,-28.0,12.06],"turn":90},{"piece":"pot_tall","pos":[5.9,-37.9,12.06],"turn":-90},{"piece":"pot_round","pos":[5.9,-35.4,12.06],"turn":-90},{"piece":"vase","pos":[6.3,-33.4,12.06],"turn":-90},{"piece":"pot_rack","pos":[12.0,-1.8,24.06],"turn":0},{"piece":"pot_tall","pos":[2.1,-10.1,24.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,24.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,24.06],"turn":90},{"piece":"pot_tall","pos":[13.9,-13.5,24.06],"turn":-90},{"piece":"pot_tall","pos":[13.9,-10.5,24.06],"turn":-90},{"piece":"pot_rack","pos":[1.8,-20.0,24.06],"turn":90},{"piece":"pot_rack","pos":[4.0,-1.7,0.01],"turn":0},{"piece":"pot_tall","pos":[3.0,-5.6,0.01],"turn":0}]},"house_11_03":{"name":"house_11_03","title":"Armourer","size":[24.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[24.0,-4.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[4.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_door","pos":[12.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[20.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[20.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[24.0,-4.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[4.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[12.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[20.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[24.0,-8.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[20.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[24.0,-4.0,24.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-8.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-8.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[20.0,-8.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[24.0,0.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-8.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[24.0,-8.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[8.6,-8.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-8.5,8.6],"turn":0},{"piece":"crate","pos":[18.7,-10.25,0.01],"turn":0},{"piece":"barrel","pos":[21.9,-10.05,0.01],"turn":0},{"piece":"barrel","pos":[26.05,-5.5,0.01],"turn":90},{"piece":"barrel","pos":[26.05,-2.7,0.01],"turn":90},{"piece":"rack_saffron","pos":[4.0,-6.5,24.06],"turn":180},{"piece":"baskets","pos":[11.4,-6.5,24.06],"turn":180},{"piece":"vase","pos":[14.6,-6.3,24.06],"turn":180},{"piece":"rack_plum","pos":[20.0,-1.5,24.06],"turn":0},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_11_34":{"name":"house_11_34","title":"GlazeMixer","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"pot_tall","pos":[17.9,-5.6,0.01],"turn":90},{"piece":"pot_tall","pos":[17.9,-2.5,0.01],"turn":90},{"piece":"vase","pos":[1.6,-9.5,0.01],"turn":0},{"piece":"vase","pos":[3.5,-9.5,0.01],"turn":0},{"piece":"vase","pos":[5.7,-9.5,0.01],"turn":0},{"piece":"barrel","pos":[2.2,-2.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-5.45,12.06],"turn":90},{"piece":"baskets","pos":[12.6,-1.5,12.06],"turn":0},{"piece":"vase","pos":[9.4,-1.7,12.06],"turn":0},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_12_07":{"name":"house_12_07","title":"Cobbler","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[4.0,-8.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_door","pos":[12.0,-8.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"door2_wood","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"awning","pos":[12.0,0.5,6.0],"turn":180},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[4.0,-8.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[12.0,-8.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"lantern_wall","pos":[8.6,-8.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-8.5,8.6],"turn":0},{"piece":"divan","pos":[-1.95,-4.0,0.01],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,12.06],"turn":90},{"piece":"vase","pos":[6.4,-6.4,12.06],"turn":0},{"piece":"divan","pos":[12.0,-2.1,12.06],"turn":0},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_14_11":{"name":"house_14_11","title":"ShopRow","size":[8.0,48.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-36.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-36.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-44.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-44.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-20.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-28.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-36.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-44.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-48.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_door","pos":[0.0,-28.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-36.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-44.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-24.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-32.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-32.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-40.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-40.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-48.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-48.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"awning","pos":[8.5,-4.0,6.0],"turn":90},{"piece":"awning","pos":[8.5,-12.0,6.0],"turn":90},{"piece":"awning","pos":[8.5,-20.0,6.0],"turn":90},{"piece":"awning","pos":[8.5,-36.0,6.0],"turn":90},{"piece":"awning","pos":[8.5,-44.0,6.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-20.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-28.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-36.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-44.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-48.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-36.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-44.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-48.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[8.0,-48.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"sign_cloth","pos":[-0.5,-31.0,9.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-24.6,8.6],"turn":-90},{"piece":"baskets","pos":[-1.4,-11.3,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-14.6,0.01],"turn":-90},{"piece":"pot_rack","pos":[4.0,1.65,0.01],"turn":180},{"piece":"vase","pos":[9.5,-22.4,0.01],"turn":90},{"piece":"vase","pos":[9.5,-20.5,0.01],"turn":90},{"piece":"vase","pos":[9.5,-18.3,0.01],"turn":90},{"piece":"potted_plant","pos":[-1.6,-24.9,0.01],"turn":-90},{"piece":"potted_plant","pos":[-1.6,-31.1,0.01],"turn":-90},{"piece":"stack_crates","pos":[2.7,-12.0,12.06],"turn":90},{"piece":"rack_plum","pos":[1.5,-20.0,12.06],"turn":90},{"piece":"pot_tall","pos":[2.1,-26.1,12.06],"turn":90},{"piece":"pot_round","pos":[2.1,-28.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-30.6,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-42.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-45.45,12.06],"turn":90},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_14_14":{"name":"house_14_14","title":"MarketKiosk","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"door2_teal","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"awning","pos":[12.0,0.5,6.0],"turn":180},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[16.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[4.0,-16.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[12.0,-16.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"sign_drop","pos":[15.0,-16.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"vase","pos":[17.5,-6.4,0.01],"turn":90},{"piece":"vase","pos":[17.5,-4.5,0.01],"turn":90},{"piece":"vase","pos":[17.5,-2.3,0.01],"turn":90},{"piece":"pot_tall","pos":[2.1,-2.1,12.06],"turn":90},{"piece":"pot_round","pos":[2.1,-4.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-6.6,12.06],"turn":90},{"piece":"divan","pos":[13.9,-4.0,12.06],"turn":-90},{"piece":"pot_tall","pos":[2.1,-13.9,12.06],"turn":180},{"piece":"pot_round","pos":[4.6,-13.9,12.06],"turn":180},{"piece":"vase","pos":[6.6,-14.3,12.06],"turn":180},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_19_36":{"name":"house_19_36","title":"MordantStore","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"barrel","pos":[2.5,-18.05,0.01],"turn":0},{"piece":"barrel","pos":[5.3,-18.05,0.01],"turn":0},{"piece":"bolts","pos":[4.0,-4.0,12.06],"turn":0},{"piece":"rack_plum","pos":[4.0,-14.5,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_22_01":{"name":"house_22_01","title":"GardenersShed","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"potted_plant","pos":[9.6,-15.1,0.01],"turn":90},{"piece":"potted_plant","pos":[9.6,-8.9,0.01],"turn":90},{"piece":"baskets","pos":[3.3,-17.4,0.01],"turn":0},{"piece":"vase","pos":[6.6,-17.5,0.01],"turn":0},{"piece":"tree","pos":[3.7,-4.3,12.06],"turn":180},{"piece":"potted_plant","pos":[1.8,-14.1,12.06],"turn":180},{"piece":"potted_plant","pos":[6.0,-14.1,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_22_23":{"name":"house_22_23","title":"WeighHouse","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"banner","pos":[16.5,-12.0,9.7],"turn":90},{"piece":"banner","pos":[-0.5,-4.0,9.7],"turn":-90},{"piece":"crate","pos":[5.3,2.25,0.01],"turn":180},{"piece":"barrel","pos":[2.1,2.05,0.01],"turn":180},{"piece":"baskets","pos":[11.3,-17.4,0.01],"turn":0},{"piece":"vase","pos":[14.6,-17.5,0.01],"turn":0},{"piece":"stack_crates","pos":[4.0,-2.7,12.06],"turn":0},{"piece":"barrel","pos":[13.45,-2.2,12.06],"turn":0},{"piece":"barrel","pos":[10.55,-2.2,12.06],"turn":0},{"piece":"sacks","pos":[2.9,-12.0,12.06],"turn":90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_25_04":{"name":"house_25_04","title":"Carpenter","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[4.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_door","pos":[12.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[8.6,-8.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-8.5,8.6],"turn":0},{"piece":"crate","pos":[18.25,-5.3,0.01],"turn":90},{"piece":"barrel","pos":[18.05,-2.1,0.01],"turn":90},{"piece":"stack_crates","pos":[4.0,-2.7,12.06],"turn":0},{"piece":"barrel","pos":[13.8,-5.45,12.06],"turn":-90},{"piece":"barrel","pos":[13.8,-2.55,12.06],"turn":-90},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_25_14":{"name":"house_25_14","title":"Arcade","size":[48.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[36.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[44.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[48.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[4.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[20.0,-8.0,0.0],"turn":0},{"piece":"wall2_door","pos":[28.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[36.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[44.0,-8.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[28.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[48.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[48.0,-8.0,0.0],"turn":0.0},{"piece":"awning","pos":[4.0,0.5,6.0],"turn":180},{"piece":"awning","pos":[20.0,0.5,6.0],"turn":180},{"piece":"awning","pos":[36.0,0.5,6.0],"turn":180},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[36.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[44.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[48.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[4.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[12.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[20.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[28.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[36.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[44.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[48.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[48.0,-8.0,12.0],"turn":0.0},{"piece":"sign_cloth","pos":[31.0,-8.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[24.6,-8.5,8.6],"turn":0},{"piece":"bougainvillea","pos":[12.0,-8.5,15.0],"turn":0},{"piece":"baskets","pos":[49.4,-4.7,0.01],"turn":90},{"piece":"vase","pos":[49.5,-1.4,0.01],"turn":90},{"piece":"vase","pos":[-1.5,-1.6,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-3.5,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-5.7,0.01],"turn":-90},{"piece":"stack_crates","pos":[4.0,-5.3,12.06],"turn":180},{"piece":"rack_plum","pos":[12.0,-1.5,12.06],"turn":0},{"piece":"pot_tall","pos":[29.9,-2.1,12.06],"turn":0},{"piece":"pot_round","pos":[27.4,-2.1,12.06],"turn":0},{"piece":"vase","pos":[25.4,-1.7,12.06],"turn":0},{"piece":"barrel","pos":[45.45,-2.2,12.06],"turn":0},{"piece":"barrel","pos":[42.55,-2.2,12.06],"turn":0},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_25_29":{"name":"house_25_29","title":"DyersHouse","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[16.0,-4.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_door","pos":[4.0,-8.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"door2_teal","pos":[4.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[16.0,-4.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[4.0,-8.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-8.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[16.0,-4.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[4.0,-8.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[12.0,-8.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,-8.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[16.0,-8.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"lantern_wall","pos":[0.6,-8.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[7.4,-8.5,8.6],"turn":0},{"piece":"banner","pos":[12.0,-8.5,9.7],"turn":0},{"piece":"divan","pos":[12.0,1.95,0.01],"turn":180},{"piece":"bolts","pos":[4.0,-4.0,24.06],"turn":90},{"piece":"rack_saffron","pos":[12.0,-6.5,24.06],"turn":180},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_25_34":{"name":"house_25_34","title":"WoolStore","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"baskets","pos":[4.7,1.4,0.01],"turn":180},{"piece":"vase","pos":[1.4,1.5,0.01],"turn":180},{"piece":"rug","pos":[4.0,-4.0,12.06],"turn":0},{"piece":"baskets","pos":[4.0,-3.6,12.13],"turn":0},{"piece":"baskets","pos":[11.4,-6.5,12.06],"turn":180},{"piece":"vase","pos":[14.6,-6.3,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_26_08":{"name":"house_26_08","title":"Farrier","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"barrel","pos":[5.5,2.05,0.01],"turn":180},{"piece":"barrel","pos":[2.7,2.05,0.01],"turn":180},{"piece":"crate","pos":[-2.25,-10.7,0.01],"turn":-90},{"piece":"barrel","pos":[-2.05,-13.9,0.01],"turn":-90},{"piece":"stack_crates","pos":[4.0,-2.7,12.06],"turn":0},{"piece":"barrel","pos":[5.8,-13.45,12.06],"turn":-90},{"piece":"barrel","pos":[5.8,-10.55,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_26_13":{"name":"house_26_13","title":"Grocer","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"awning","pos":[4.0,0.5,6.0],"turn":180},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"sign_bread","pos":[8.5,-9.0,9.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"baskets","pos":[-1.4,-11.3,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-14.6,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-1.6,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-3.5,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-5.7,0.01],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,12.06],"turn":0},{"piece":"baskets","pos":[4.0,-3.6,12.13],"turn":0},{"piece":"baskets","pos":[1.5,-11.4,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_28_06":{"name":"house_28_06","title":"CustomsHouse","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[12.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"wall2_upper_window","pos":[4.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[16.0,-4.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[16.0,-12.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper_window","pos":[4.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"lantern","pos":[4.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[4.0,-0.0,24.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[12.0,-0.0,24.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[16.0,-4.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[16.0,-12.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[4.0,-16.0,24.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[12.0,-16.0,24.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[16.0,-16.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"banner","pos":[4.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[4.0,-16.5,9.7],"turn":0},{"piece":"banner","pos":[16.5,-4.0,21.7],"turn":90},{"piece":"crate","pos":[5.6,-2.4,24.06],"turn":0},{"piece":"barrel","pos":[2.3,-2.2,24.06],"turn":0},{"piece":"barrel","pos":[13.45,-2.2,24.06],"turn":0},{"piece":"barrel","pos":[10.55,-2.2,24.06],"turn":0},{"piece":"stack_crates","pos":[12.0,-13.3,24.06],"turn":180},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_28_28":{"name":"house_28_28","title":"WeaversWorkshop","size":[24.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[24.0,-4.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[20.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"awning","pos":[20.0,-16.5,6.0],"turn":0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[24.0,-4.0,12.0],"turn":90,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[20.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"sign_cloth","pos":[-0.5,-15.0,9.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"baskets","pos":[3.3,-17.4,0.01],"turn":0},{"piece":"vase","pos":[6.6,-17.5,0.01],"turn":0},{"piece":"pot_tall","pos":[5.9,-2.1,12.06],"turn":0},{"piece":"pot_round","pos":[3.4,-2.1,12.06],"turn":0},{"piece":"vase","pos":[1.4,-1.7,12.06],"turn":0},{"piece":"rack_saffron","pos":[20.0,-1.5,12.06],"turn":0},{"piece":"loom","pos":[1.9,-12.0,12.06],"turn":90},{"piece":"baskets","pos":[11.4,-14.5,12.06],"turn":180},{"piece":"vase","pos":[14.6,-14.3,12.06],"turn":180},{"piece":"loom","pos":[4.0,-4.0,0.01],"turn":90},{"piece":"baskets","pos":[2.5,-1.5,0.01],"turn":0}]},"house_29_03":{"name":"house_29_03","title":"FodderBarn","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"crate","pos":[5.3,2.25,0.01],"turn":180},{"piece":"barrel","pos":[2.1,2.05,0.01],"turn":180},{"piece":"stack_crates","pos":[2.7,-4.0,12.06],"turn":90},{"piece":"barrel","pos":[13.45,-2.2,12.06],"turn":0},{"piece":"barrel","pos":[10.55,-2.2,12.06],"turn":0},{"piece":"sacks","pos":[4.0,-13.1,12.06],"turn":180},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":70},{"piece":"barrel","pos":[5.8,-2.1,0.01],"turn":0}]},"house_29_32":{"name":"house_29_32","title":"CardersHouse","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[16.0,-4.0,0.0],"turn":90},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"baskets","pos":[17.4,-4.7,0.01],"turn":90},{"piece":"vase","pos":[17.5,-1.4,0.01],"turn":90},{"piece":"rack_saffron","pos":[14.5,-4.0,12.06],"turn":-90},{"piece":"baskets","pos":[14.5,-12.6,12.06],"turn":-90},{"piece":"vase","pos":[14.3,-9.4,12.06],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_31_14":{"name":"house_31_14","title":"WaterCarriers","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"sign_drop","pos":[16.5,-9.0,9.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"barrel","pos":[5.5,2.05,0.01],"turn":180},{"piece":"barrel","pos":[2.7,2.05,0.01],"turn":180},{"piece":"pot_tall","pos":[17.9,-5.6,0.01],"turn":90},{"piece":"pot_tall","pos":[17.9,-2.5,0.01],"turn":90},{"piece":"vat_indigo","pos":[11.65,-4.35,12.06],"turn":0},{"piece":"barrel","pos":[2.2,-10.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-13.45,12.06],"turn":90},{"piece":"pot_tall","pos":[13.9,-13.5,12.06],"turn":-90},{"piece":"pot_tall","pos":[13.9,-10.5,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_32_30":{"name":"house_32_30","title":"MasterWeaver","size":[24.0,24.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,23.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[16.0,-4.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[24.0,-20.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[4.0,-24.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[12.0,-24.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[20.0,-24.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"door2_teal","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"door2_teal","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,-24.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[20.0,-16.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[16.0,-4.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[16.0,-12.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[24.0,-20.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[4.0,-24.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-24.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[20.0,-24.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"lantern","pos":[20.0,-20.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-20.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[0.0,-24.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[24.0,-24.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[4.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[12.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[20.0,-16.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[16.0,-4.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[16.0,-12.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[24.0,-20.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[4.0,-24.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[12.0,-24.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[20.0,-24.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-20.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[16.0,-16.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[24.0,-16.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,-24.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[24.0,-24.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"bougainvillea","pos":[20.0,-15.5,27.0],"turn":180},{"piece":"loom","pos":[-1.75,-20.0,0.01],"turn":-90},{"piece":"divan","pos":[-1.95,-4.0,0.01],"turn":-90},{"piece":"bolts","pos":[4.0,-4.0,24.06],"turn":90},{"piece":"rack_plum","pos":[14.5,-4.0,24.06],"turn":-90},{"piece":"loom","pos":[1.9,-12.0,24.06],"turn":90},{"piece":"baskets","pos":[14.5,-12.6,24.06],"turn":-90},{"piece":"vase","pos":[14.3,-9.4,24.06],"turn":-90},{"piece":"rack_saffron","pos":[1.5,-20.0,24.06],"turn":90},{"piece":"loom","pos":[4.0,-4.0,0.01],"turn":90},{"piece":"baskets","pos":[2.5,-1.5,0.01],"turn":0}]},"house_33_03":{"name":"house_33_03","title":"CartersLodge","size":[24.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[24.0,-4.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_door","pos":[24.0,-12.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[24.0,-12.0,0.0],"turn":90},{"piece":"door2_wood","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[20.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[24.0,-4.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_upper_window","pos":[24.0,-12.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[4.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[20.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"lantern","pos":[20.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[20.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[24.0,-4.0,24.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[24.0,-12.0,24.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-16.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-16.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[20.0,-16.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[24.0,0.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[24.0,-16.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[24.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[24.5,-8.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"banner","pos":[20.0,-16.5,9.7],"turn":0},{"piece":"banner","pos":[4.0,-16.5,21.7],"turn":0},{"piece":"divan","pos":[-1.95,-12.0,0.01],"turn":-90},{"piece":"barrel","pos":[2.5,-18.05,0.01],"turn":0},{"piece":"barrel","pos":[5.3,-18.05,0.01],"turn":0},{"piece":"rack_plum","pos":[4.0,-1.5,24.06],"turn":0},{"piece":"baskets","pos":[3.4,-14.5,24.06],"turn":180},{"piece":"vase","pos":[6.6,-14.3,24.06],"turn":180},{"piece":"rack_saffron","pos":[12.0,-14.5,24.06],"turn":180},{"piece":"pot_tall","pos":[21.9,-13.9,24.06],"turn":-90},{"piece":"pot_round","pos":[21.9,-11.4,24.06],"turn":-90},{"piece":"vase","pos":[22.3,-9.4,24.06],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_33_09":{"name":"house_33_09","title":"Stable","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-15.4,8.6],"turn":-90},{"piece":"barrel","pos":[18.05,-5.5,0.01],"turn":90},{"piece":"barrel","pos":[18.05,-2.7,0.01],"turn":90},{"piece":"pot_tall","pos":[5.9,-2.1,12.06],"turn":0},{"piece":"pot_round","pos":[3.4,-2.1,12.06],"turn":0},{"piece":"vase","pos":[1.4,-1.7,12.06],"turn":0},{"piece":"barrel","pos":[13.8,-5.45,12.06],"turn":-90},{"piece":"barrel","pos":[13.8,-2.55,12.06],"turn":-90},{"piece":"pot_tall","pos":[2.1,-10.1,12.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":70},{"piece":"barrel","pos":[5.8,-2.1,0.01],"turn":0}]},"house_34_35":{"name":"house_34_35","title":"SpinnersCottage","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[8.0,-12.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-15.4,8.6],"turn":-90},{"piece":"baskets","pos":[4.7,1.4,0.01],"turn":180},{"piece":"vase","pos":[1.4,1.5,0.01],"turn":180},{"piece":"potted_plant","pos":[-1.6,-8.9,0.01],"turn":-90},{"piece":"potted_plant","pos":[-1.6,-15.1,0.01],"turn":-90},{"piece":"bolts","pos":[4.0,-4.0,12.06],"turn":0},{"piece":"rack_plum","pos":[6.5,-12.0,12.06],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_35_16":{"name":"house_35_16","title":"Shrine","size":[8.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_door","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[4.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"door2_teal","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0},{"piece":"parapet_crenel","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[8.0,-4.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[4.0,-8.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,-8.0,12.0],"turn":0.0},{"piece":"lantern_wall","pos":[7.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[0.6,0.5,8.6],"turn":180},{"piece":"banner","pos":[8.5,-4.0,9.7],"turn":90},{"piece":"potted_plant","pos":[7.1,1.6,0.01],"turn":180},{"piece":"potted_plant","pos":[0.9,1.6,0.01],"turn":180},{"piece":"potted_plant","pos":[6.2,-1.9,12.06],"turn":0},{"piece":"potted_plant","pos":[2.0,-1.9,12.06],"turn":0}]},"house_36_07":{"name":"house_36_07","title":"Gatehouse","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[8.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper_window","pos":[8.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"lantern","pos":[4.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-0.0,24.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[8.0,-4.0,24.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[8.0,-12.0,24.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-16.0,24.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[8.0,0.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[8.0,-16.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"banner","pos":[8.5,-4.0,9.7],"turn":90},{"piece":"banner","pos":[-0.5,-4.0,9.7],"turn":-90},{"piece":"banner","pos":[-0.5,-12.0,21.7],"turn":-90},{"piece":"crate","pos":[5.6,-5.6,24.06],"turn":-90},{"piece":"barrel","pos":[5.8,-2.3,24.06],"turn":-90},{"piece":"barrel","pos":[2.2,-10.55,24.06],"turn":90},{"piece":"barrel","pos":[2.2,-13.45,24.06],"turn":90},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":10},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_36_23":{"name":"house_36_23","title":"WashHouse","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[16.0,-12.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[12.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"door2_teal","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-15.4,8.6],"turn":-90},{"piece":"baskets","pos":[-1.4,-3.3,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-6.6,0.01],"turn":-90},{"piece":"vase","pos":[14.4,1.5,0.01],"turn":180},{"piece":"vase","pos":[12.5,1.5,0.01],"turn":180},{"piece":"vase","pos":[10.3,1.5,0.01],"turn":180},{"piece":"rack_saffron","pos":[4.0,-1.5,12.06],"turn":0},{"piece":"baskets","pos":[3.4,-14.5,12.06],"turn":180},{"piece":"vase","pos":[6.6,-14.3,12.06],"turn":180},{"piece":"rack_red","pos":[14.5,-12.0,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_37_31":{"name":"house_37_31","title":"WeaversShed","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"loom","pos":[-1.75,-12.0,0.01],"turn":-90},{"piece":"bolts","pos":[12.0,-4.0,12.06],"turn":0},{"piece":"rack_saffron","pos":[1.5,-12.0,12.06],"turn":90},{"piece":"loom","pos":[14.1,-12.0,12.06],"turn":-90},{"piece":"loom","pos":[4.0,-4.0,0.01],"turn":90},{"piece":"baskets","pos":[2.5,-1.5,0.01],"turn":0}]},"potters":{"name":"potters","title":"PottersWorkshop","size":[32.0,32.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[12.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"wall2_door","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[20.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[32.0,-4.0,0.0],"turn":90},{"piece":"wall2_window","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"wall2_window","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[32.0,-12.0,0.0],"turn":90},{"piece":"wall2_door","pos":[24.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[8.0,-20.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[32.0,-20.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[24.0,-20.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[4.0,-32.0,0.0],"turn":0},{"piece":"wall2_door","pos":[8.0,-28.0,0.0],"turn":90},{"piece":"wall2_door","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"wall2_window","pos":[28.0,-32.0,0.0],"turn":0},{"piece":"wall2_window","pos":[32.0,-28.0,0.0],"turn":90},{"piece":"wall2_window","pos":[24.0,-28.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-32.0,0.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-28.0,11.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[12.0,-8.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[20.0,-8.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[32.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[8.0,-12.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[32.0,-12.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[24.0,-12.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[8.0,-20.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[32.0,-20.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[24.0,-20.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[4.0,-32.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[8.0,-28.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[28.0,-32.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[32.0,-28.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[24.0,-28.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-32.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,-32.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-32.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,-32.0,12.0],"turn":0.0},{"piece":"counter","pos":[20.0,-1.45,0.01],"turn":0},{"piece":"shelf","pos":[20.0,-0.5,5.4],"turn":0},{"piece":"pot_tall","pos":[30.4,-1.6,0.01],"turn":0},{"piece":"vase","pos":[28.4,-1.2,0.01],"turn":0},{"piece":"vase","pos":[14.0,-1.6,0.01],"turn":0},{"piece":"vase","pos":[12.0,-1.6,0.01],"turn":0},{"piece":"barrel","pos":[6.4,-6.3,0.01],"turn":0},{"piece":"pot_rack","pos":[1.65,-20.0,0.01],"turn":90},{"piece":"stack_crates","pos":[5.6,-20.0,0.01],"turn":90},{"piece":"barrel","pos":[1.7,-13.9,0.01],"turn":0},{"piece":"pot_rack","pos":[30.35,-20.0,0.01],"turn":-90},{"piece":"shelf","pos":[24.5,-20.0,5.2],"turn":90},{"piece":"baskets","pos":[28.6,-30.9,0.01],"turn":0},{"piece":"vase","pos":[30.8,-30.7,0.01],"turn":0},{"piece":"lantern","pos":[4.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[4.0,-28.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-28.0,10.4],"turn":0.0},{"piece":"kiln","pos":[12.0,-12.0,0.01],"turn":0},{"piece":"pot_rack","pos":[20.0,-25.1,0.01],"turn":0},{"piece":"pot_rack","pos":[20.0,-27.0,0.01],"turn":180},{"piece":"stack_crates","pos":[20.0,-30.0,0.01],"turn":0},{"piece":"pot_round","pos":[22.3,-10.0,0.01],"turn":0},{"piece":"pot_tall","pos":[19.8,-10.0,0.01],"turn":0},{"piece":"vase","pos":[17.5,-9.6,0.01],"turn":0},{"piece":"pot_tall","pos":[10.0,-18.5,0.01],"turn":90},{"piece":"pot_tall","pos":[10.0,-21.4,0.01],"turn":90},{"piece":"baskets","pos":[22.5,-20.8,0.01],"turn":-90},{"piece":"vase","pos":[22.4,-17.6,0.01],"turn":-90},{"piece":"sign_pot","pos":[7.0,-32.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[0.6,-32.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[7.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[32.5,-8.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[-0.5,-31.4,8.6],"turn":-90},{"piece":"lantern_wall","pos":[8.5,-8.7,8.6],"turn":90},{"piece":"lantern_wall","pos":[23.5,-31.3,8.6],"turn":-90},{"piece":"banner","pos":[32.5,-20.0,9.7],"turn":90},{"piece":"pot_rack","pos":[12.0,-1.8,12.06],"turn":0},{"piece":"pot_tall","pos":[29.9,-5.9,12.06],"turn":-90},{"piece":"pot_round","pos":[29.9,-3.4,12.06],"turn":-90},{"piece":"vase","pos":[30.3,-1.4,12.06],"turn":-90},{"piece":"pot_tall","pos":[2.1,-18.5,12.06],"turn":90},{"piece":"pot_tall","pos":[2.1,-21.5,12.06],"turn":90},{"piece":"pot_rack","pos":[30.2,-20.0,12.06],"turn":-90},{"piece":"vase","pos":[25.7,-30.3,12.06],"turn":180},{"piece":"vase","pos":[27.6,-30.3,12.06],"turn":180},{"piece":"vase","pos":[29.8,-30.3,12.06],"turn":180},{"piece":"baskets","pos":[1.5,-28.0,12.06],"turn":90}]},"streets":{"name":"streets","title":"Streets","size":[320.0,320.0],"placements":[{"piece":"palm_bed","pos":[260.0,-12.0,0.01],"turn":90},{"piece":"stack_crates","pos":[108.0,-26.05,0.01],"turn":0.0},{"piece":"stack_crates","pos":[108.0,-29.85,0.01],"turn":180},{"piece":"rack_saffron","pos":[164.0,-28.0,0.01],"turn":90},{"piece":"pot_tall","pos":[210.4,-26.6,0.01],"turn":0.0},{"piece":"pot_tall","pos":[213.5,-26.3,0.01],"turn":0.0},{"piece":"pot_round","pos":[211.8,-28.6,0.01],"turn":0.0},{"piece":"pot_round","pos":[213.9,-29.3,0.01],"turn":0.0},{"piece":"vase","pos":[209.8,-29.7,0.01],"turn":0.0},{"piece":"vase","pos":[212.4,-30.5,0.01],"turn":0.0},{"piece":"cypress","pos":[172.0,-36.0,0.01],"turn":90},{"piece":"palm_bed","pos":[212.0,-44.0,0.01],"turn":270},{"piece":"cart","pos":[108.0,-53.64,0.01],"turn":90},{"piece":"baskets","pos":[110.7,-51.6,0.01],"turn":270},{"piece":"sacks","pos":[267.1,-52.0,0.01],"turn":90.0},{"piece":"baskets","pos":[270.4,-51.7,0.01],"turn":90.0},{"piece":"ladder","pos":[41.5,-60.0,0.0],"turn":90},{"piece":"pot_tall","pos":[218.6,-61.6,0.01],"turn":90.0},{"piece":"pot_tall","pos":[218.3,-58.5,0.01],"turn":90.0},{"piece":"pot_round","pos":[220.6,-60.2,0.01],"turn":90.0},{"piece":"pot_round","pos":[221.3,-58.1,0.01],"turn":90.0},{"piece":"vase","pos":[221.7,-62.2,0.01],"turn":90.0},{"piece":"vase","pos":[222.5,-59.6,0.01],"turn":90.0},{"piece":"tea_table","pos":[132.0,-68.0,0.01],"turn":90.0},{"piece":"divan","pos":[129.5,-68.0,0.01],"turn":90.0},{"piece":"divan","pos":[134.5,-68.0,0.01],"turn":270},{"piece":"stall","pos":[179.1,-68.0,0.01],"turn":-90.0},{"piece":"baskets","pos":[183.0,-67.0,0.01],"turn":-90.0},{"piece":"ladder","pos":[281.5,-68.0,0.0],"turn":90},{"piece":"vat_indigo","pos":[60.0,-76.0,0.01],"turn":180.0},{"piece":"stack_crates","pos":[202.05,-76.0,0.01],"turn":90.0},{"piece":"stack_crates","pos":[205.85,-76.0,0.01],"turn":270},{"piece":"tree","pos":[252.0,-76.0,0.01],"turn":0},{"piece":"tree","pos":[100.0,-84.0,0.01],"turn":180},{"piece":"cypress","pos":[292.0,-84.0,0.01],"turn":180},{"piece":"tree","pos":[60.0,-92.0,0.01],"turn":180},{"piece":"palm_bed","pos":[124.0,-92.0,0.01],"turn":180},{"piece":"rack_red","pos":[180.0,-92.0,0.01],"turn":0},{"piece":"rack_plum","pos":[188.0,-92.0,0.01],"turn":0},{"piece":"baskets","pos":[260.4,-93.3,0.01],"turn":180.0},{"piece":"baskets","pos":[259.5,-91.8,0.01],"turn":194},{"piece":"pot_round","pos":[261.6,-89.9,0.01],"turn":180.0},{"piece":"vase","pos":[258.1,-89.8,0.01],"turn":180.0},{"piece":"cart","pos":[194.36,-100.0,0.01],"turn":0},{"piece":"baskets","pos":[196.4,-102.7,0.01],"turn":180},{"piece":"pot_rack","pos":[252.0,-97.0,0.01],"turn":0.0},{"piece":"pot_rack","pos":[252.0,-98.9,0.01],"turn":180},{"piece":"stack_crates","pos":[252.0,-101.9,0.01],"turn":0.0},{"piece":"cypress","pos":[12.0,-108.0,0.01],"turn":180},{"piece":"rack_saffron","pos":[60.0,-108.0,0.01],"turn":90},{"piece":"rack_red","pos":[108.0,-108.0,0.01],"turn":0},{"piece":"tree","pos":[164.0,-108.0,0.01],"turn":90},{"piece":"stall","pos":[212.0,-108.9,0.01],"turn":0.0},{"piece":"baskets","pos":[211.0,-105.0,0.01],"turn":0.0},{"piece":"rack_plum","pos":[220.0,-108.0,0.01],"turn":0},{"piece":"cart","pos":[45.64,-116.0,0.01],"turn":-180},{"piece":"baskets","pos":[43.6,-113.3,0.01],"turn":0},{"piece":"stall","pos":[164.0,-116.9,0.01],"turn":0.0},{"piece":"baskets","pos":[163.0,-113.0,0.01],"turn":0.0},{"piece":"stairs","pos":[132.0,-124.0,0.0],"turn":90},{"piece":"stall","pos":[148.9,-124.0,0.01],"turn":90.0},{"piece":"baskets","pos":[145.0,-125.0,0.01],"turn":90.0},{"piece":"stack_crates","pos":[188.0,-122.05,0.01],"turn":0.0},{"piece":"stack_crates","pos":[188.0,-125.85,0.01],"turn":180},{"piece":"stack_crates","pos":[17.9,-132.0,0.01],"turn":90.0},{"piece":"barrel","pos":[21.5,-134.5,0.01],"turn":90.0},{"piece":"barrel","pos":[21.5,-132.0,0.01],"turn":90.0},{"piece":"barrel","pos":[21.5,-129.5,0.01],"turn":90.0},{"piece":"stall","pos":[172.0,-132.9,0.01],"turn":0.0},{"piece":"baskets","pos":[171.0,-129.0,0.01],"turn":0.0},{"piece":"stack_crates","pos":[301.95,-132.0,0.01],"turn":-90.0},{"piece":"stack_crates","pos":[298.15,-132.0,0.01],"turn":90},{"piece":"rack_saffron","pos":[100.0,-140.0,0.01],"turn":0},{"piece":"stall","pos":[124.9,-140.0,0.01],"turn":90.0},{"piece":"baskets","pos":[121.0,-141.0,0.01],"turn":90.0},{"piece":"baskets","pos":[138.7,-140.4,0.01],"turn":90.0},{"piece":"baskets","pos":[140.2,-139.5,0.01],"turn":104},{"piece":"pot_round","pos":[142.1,-141.6,0.01],"turn":90.0},{"piece":"vase","pos":[142.2,-138.1,0.01],"turn":90.0},{"piece":"rack_red","pos":[196.0,-140.0,0.01],"turn":0},{"piece":"bolts","pos":[212.0,-140.0,0.01],"turn":-90.0},{"piece":"cart","pos":[156.0,-149.64,0.01],"turn":90},{"piece":"baskets","pos":[158.7,-147.6,0.01],"turn":270},{"piece":"well","pos":[164.0,-148.0,0.01],"turn":0.0},{"piece":"stall","pos":[179.1,-148.0,0.01],"turn":-90.0},{"piece":"baskets","pos":[183.0,-147.0,0.01],"turn":-90.0},{"piece":"rack_plum","pos":[196.0,-148.0,0.01],"turn":0},{"piece":"rack_saffron","pos":[116.0,-156.0,0.01],"turn":0},{"piece":"bolts","pos":[132.0,-156.0,0.01],"turn":90.0},{"piece":"stall","pos":[84.0,-164.9,0.01],"turn":0.0},{"piece":"baskets","pos":[83.0,-161.0,0.01],"turn":0.0},{"piece":"tree","pos":[92.0,-164.0,0.01],"turn":270},{"piece":"sacks","pos":[107.1,-164.0,0.01],"turn":90.0},{"piece":"baskets","pos":[110.4,-163.7,0.01],"turn":90.0},{"piece":"rack_red","pos":[116.0,-164.0,0.01],"turn":0},{"piece":"stall","pos":[148.0,-163.1,0.01],"turn":180.0},{"piece":"baskets","pos":[149.0,-167.0,0.01],"turn":180.0},{"piece":"sacks","pos":[164.0,-164.9,0.01],"turn":180.0},{"piece":"baskets","pos":[163.7,-161.6,0.01],"turn":180.0},{"piece":"stall","pos":[188.0,-163.1,0.01],"turn":180.0},{"piece":"baskets","pos":[189.0,-167.0,0.01],"turn":180.0},{"piece":"stack_crates","pos":[172.0,-173.95,0.01],"turn":180.0},{"piece":"stack_crates","pos":[172.0,-170.15,0.01],"turn":360},{"piece":"crate","pos":[204.7,-170.5,0.01],"turn":-90.0},{"piece":"crate","pos":[203.0,-173.7,0.01],"turn":-70},{"piece":"barrel","pos":[201.7,-170.7,0.01],"turn":-90.0},{"piece":"barrel","pos":[206.2,-173.7,0.01],"turn":-90.0},{"piece":"cart","pos":[122.36,-180.0,0.01],"turn":0},{"piece":"baskets","pos":[124.4,-182.7,0.01],"turn":180},{"piece":"palm_bed","pos":[148.0,-180.0,0.01],"turn":0},{"piece":"crate","pos":[93.5,-188.7,0.01],"turn":180.0},{"piece":"crate","pos":[90.3,-187.0,0.01],"turn":200},{"piece":"barrel","pos":[93.3,-185.7,0.01],"turn":180.0},{"piece":"barrel","pos":[90.3,-190.2,0.01],"turn":180.0},{"piece":"stall","pos":[140.0,-187.1,0.01],"turn":180.0},{"piece":"baskets","pos":[141.0,-191.0,0.01],"turn":180.0},{"piece":"stack_crates","pos":[164.0,-190.1,0.01],"turn":180.0},{"piece":"barrel","pos":[166.5,-186.5,0.01],"turn":180.0},{"piece":"barrel","pos":[164.0,-186.5,0.01],"turn":180.0},{"piece":"barrel","pos":[161.5,-186.5,0.01],"turn":180.0},{"piece":"tree","pos":[220.0,-188.0,0.01],"turn":180},{"piece":"stack_crates","pos":[309.95,-188.0,0.01],"turn":-90.0},{"piece":"stack_crates","pos":[306.15,-188.0,0.01],"turn":90},{"piece":"pillar","pos":[124.0,-196.0,0.0],"turn":0.0},{"piece":"lantern_wall","pos":[124.0,-194.75,8.6],"turn":180},{"piece":"pillar","pos":[140.0,-196.0,0.0],"turn":0.0},{"piece":"lantern_wall","pos":[140.0,-194.75,8.6],"turn":180},{"piece":"pillar","pos":[156.0,-196.0,0.0],"turn":0.0},{"piece":"lantern_wall","pos":[156.0,-194.75,8.6],"turn":180},{"piece":"cart","pos":[205.64,-196.0,0.01],"turn":-180},{"piece":"baskets","pos":[203.6,-193.3,0.01],"turn":0},{"piece":"tree","pos":[252.0,-196.0,0.01],"turn":270},{"piece":"cypress","pos":[180.0,-204.0,0.01],"turn":270},{"piece":"stack_crates","pos":[50.05,-212.0,0.01],"turn":90.0},{"piece":"stack_crates","pos":[53.85,-212.0,0.01],"turn":270},{"piece":"rack_plum","pos":[180.0,-212.0,0.01],"turn":90},{"piece":"palm_bed","pos":[244.0,-212.0,0.01],"turn":0},{"piece":"stack_crates","pos":[148.0,-217.9,0.01],"turn":0.0},{"piece":"barrel","pos":[145.5,-221.5,0.01],"turn":0.0},{"piece":"barrel","pos":[148.0,-221.5,0.01],"turn":0.0},{"piece":"barrel","pos":[150.5,-221.5,0.01],"turn":0.0},{"piece":"rack_saffron","pos":[212.0,-220.0,0.01],"turn":0},{"piece":"stack_crates","pos":[301.95,-220.0,0.01],"turn":-90.0},{"piece":"stack_crates","pos":[298.15,-220.0,0.01],"turn":90},{"piece":"stall","pos":[124.9,-236.0,0.01],"turn":90.0},{"piece":"baskets","pos":[121.0,-237.0,0.01],"turn":90.0},{"piece":"plank","pos":[252.0,-236.0,11.31],"turn":0},{"piece":"rack_red","pos":[284.0,-236.0,0.01],"turn":0},{"piece":"cypress","pos":[20.0,-244.0,0.01],"turn":0},{"piece":"bolts","pos":[212.0,-244.0,0.01],"turn":-90.0},{"piece":"rack_plum","pos":[284.0,-244.0,0.01],"turn":0},{"piece":"vat_indigo","pos":[52.0,-252.0,0.01],"turn":180.0},{"piece":"cart","pos":[100.0,-250.36,0.01],"turn":-90},{"piece":"baskets","pos":[97.3,-252.4,0.01],"turn":90},{"piece":"baskets","pos":[235.6,-250.7,0.01],"turn":0.0},{"piece":"baskets","pos":[236.5,-252.2,0.01],"turn":14},{"piece":"pot_round","pos":[234.4,-254.1,0.01],"turn":0.0},{"piece":"vase","pos":[237.9,-254.2,0.01],"turn":0.0},{"piece":"ladder","pos":[260.0,-249.5,0.0],"turn":0},{"piece":"stack_crates","pos":[301.95,-252.0,0.01],"turn":-90.0},{"piece":"stack_crates","pos":[298.15,-252.0,0.01],"turn":90},{"piece":"palm_bed","pos":[36.0,-260.0,0.01],"turn":0},{"piece":"tree","pos":[276.0,-260.0,0.01],"turn":180},{"piece":"cart","pos":[60.0,-269.64,0.01],"turn":90},{"piece":"baskets","pos":[62.7,-267.6,0.01],"turn":270},{"piece":"rack_saffron","pos":[220.0,-268.0,0.01],"turn":0},{"piece":"palm_bed","pos":[228.0,-268.0,0.01],"turn":90},{"piece":"bolts","pos":[268.0,-268.0,0.01],"turn":0.0},{"piece":"stairs","pos":[92.0,-276.0,0.0],"turn":90},{"piece":"cypress","pos":[124.0,-276.0,0.01],"turn":90},{"piece":"stack_crates","pos":[57.9,-284.0,0.01],"turn":90.0},{"piece":"barrel","pos":[61.5,-286.5,0.01],"turn":90.0},{"piece":"barrel","pos":[61.5,-284.0,0.01],"turn":90.0},{"piece":"barrel","pos":[61.5,-281.5,0.01],"turn":90.0},{"piece":"cart","pos":[242.36,-284.0,0.01],"turn":0},{"piece":"baskets","pos":[244.4,-286.7,0.01],"turn":180},{"piece":"stack_crates","pos":[108.0,-301.95,0.01],"turn":180.0},{"piece":"stack_crates","pos":[108.0,-298.15,0.01],"turn":360},{"piece":"cart","pos":[93.64,-308.0,0.01],"turn":-180},{"piece":"baskets","pos":[91.6,-305.3,0.01],"turn":0},{"piece":"cypress","pos":[220.0,-308.0,0.01],"turn":90}]},"teahouse":{"name":"teahouse","title":"TeaHouse","size":[32,32],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[12.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"wall2_window","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_window","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[24.0,-4.0,0.0],"turn":90},{"piece":"wall2_door","pos":[24.0,-12.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[24.0,-20.0,0.0],"turn":90},{"piece":"wall2_window","pos":[4.0,-24.0,0.0],"turn":0},{"piece":"wall2_door","pos":[12.0,-24.0,0.0],"turn":0},{"piece":"wall2_window","pos":[20.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[4.0,-32.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[12.0,-32.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[20.0,-32.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"wall2_arcade","pos":[24.0,-28.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[32.0,-4.0,0.0],"turn":90},{"piece":"wall2_door","pos":[32.0,-12.0,0.0],"turn":90},{"piece":"wall2_window","pos":[32.0,-20.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[28.0,-24.0,0.0],"turn":0},{"piece":"corner2","pos":[0,0,0.0],"turn":0.0},{"piece":"corner2","pos":[32,0,0.0],"turn":0.0},{"piece":"corner2","pos":[32,-24,0.0],"turn":0.0},{"piece":"corner2","pos":[24,-32,0.0],"turn":0.0},{"piece":"corner2","pos":[0,-32,0.0],"turn":0.0},{"piece":"corner2","pos":[24,-24,0.0],"turn":0.0},{"piece":"corner2","pos":[0,-24,0.0],"turn":0.0},{"piece":"wall2_arcade","pos":[12.0,-8.0,0.0],"turn":360},{"piece":"wall2_arcade","pos":[12.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[16.0,-12.0,0.0],"turn":270},{"piece":"wall2_arcade","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[8,-8,0.0],"turn":0.0},{"piece":"corner2","pos":[16,-8,0.0],"turn":0.0},{"piece":"corner2","pos":[8,-16,0.0],"turn":0.0},{"piece":"corner2","pos":[16,-16,0.0],"turn":0.0},{"piece":"stairs_narrow","pos":[12,-2.5,0],"turn":-90},{"piece":"stairs","pos":[28,-28,0],"turn":0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"wall2_upper_window","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper_window","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper_window","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"wall2_upper_window","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"wall2_upper_window","pos":[24.0,-4.0,12.0],"turn":90},{"piece":"wall2_upper_door","pos":[24.0,-12.0,12.0],"turn":90},{"piece":"wall2_upper_window","pos":[24.0,-20.0,12.0],"turn":90},{"piece":"wall2_upper_window","pos":[4.0,-24.0,12.0],"turn":0},{"piece":"wall2_upper_door","pos":[12.0,-24.0,12.0],"turn":0},{"piece":"wall2_upper_window","pos":[20.0,-24.0,12.0],"turn":0},{"piece":"corner2_upper","pos":[0,0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[24,0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[24,-24,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[0,-24,12.0],"turn":0.0},{"piece":"parapet_pierced","pos":[8.0,-12.0,12.06],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-12.0,12.06],"turn":90},{"piece":"parapet_pierced","pos":[12.0,-16.0,12.06],"turn":0},{"piece":"parapet_pierced","pos":[8.0,-4.0,12.06],"turn":-90},{"piece":"parapet_pierced","pos":[4.0,-32.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[12.0,-32.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[20.0,-32.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[0.0,-28.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[24.0,-28.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[32.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[32.0,-12.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[32.0,-20.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[0,-32,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24,-32,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32,0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32,-24,12.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"dome","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,23.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,23.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,23.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180},{"piece":"parapet_crenel","pos":[4.0,-24.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180},{"piece":"parapet_crenel","pos":[12.0,-24.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[20.0,-0.0,24.0],"turn":180},{"piece":"parapet_crenel","pos":[20.0,-24.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[24.0,-4.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[24.0,-12.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-20.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[24.0,-20.0,24.0],"turn":90},{"piece":"parapet_corner","pos":[0,0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[24,0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[24,-24,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[0,-24,24.0],"turn":0.0},{"piece":"counter","pos":[3.1,-12,0.01],"turn":90},{"piece":"shelf","pos":[0.5,-9.5,5.2],"turn":90},{"piece":"shelf","pos":[0.5,-14.5,5.2],"turn":90},{"piece":"divan","pos":[1.7,-4.0,0.0],"turn":90},{"piece":"divan","pos":[1.7,-20.6,0.0],"turn":90},{"piece":"divan","pos":[22.3,-4.0,0.0],"turn":-90},{"piece":"divan","pos":[22.3,-20.0,0.0],"turn":-90},{"piece":"rug","pos":[12,-12,0.01],"turn":0},{"piece":"rug","pos":[4.6,-4.9,0.01],"turn":90},{"piece":"rug","pos":[19.4,-4.6,0.01],"turn":0},{"piece":"rug","pos":[19.2,-20,0.01],"turn":90},{"piece":"rug","pos":[5.0,-20.4,0.01],"turn":0},{"piece":"tea_table","pos":[19.2,-4.4,0.01],"turn":20},{"piece":"tea_table","pos":[19.0,-20,0.01],"turn":20},{"piece":"tea_table","pos":[5.2,-20.2,0.01],"turn":20},{"piece":"lantern","pos":[4,-4,10.4],"turn":0.0},{"piece":"lantern","pos":[20,-4,10.4],"turn":0.0},{"piece":"lantern","pos":[4,-20,10.4],"turn":0.0},{"piece":"lantern","pos":[20,-20,10.4],"turn":0.0},{"piece":"lantern","pos":[20,-12,10.4],"turn":0.0},{"piece":"lantern","pos":[12,-20,10.4],"turn":0.0},{"piece":"lantern","pos":[4.0,-28,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-28,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-28,10.4],"turn":0.0},{"piece":"lantern_wall","pos":[15.5,-8.5,8.8],"turn":0},{"piece":"lantern_wall","pos":[15.5,-15.5,8.8],"turn":-90},{"piece":"lantern_wall","pos":[8.5,-15.5,8.8],"turn":180},{"piece":"lantern_wall","pos":[8.5,-8.5,8.8],"turn":90},{"piece":"pot_tall","pos":[9.2,-25.6,0.0],"turn":0.0},{"piece":"pot_round","pos":[14.9,-25.4,0.0],"turn":0.0},{"piece":"sacks","pos":[28,-4.2,0],"turn":90},{"piece":"barrel","pos":[26.2,-21.6,0.0],"turn":0.0},{"piece":"barrel","pos":[28.6,-22.2,0.0],"turn":0.0},{"piece":"crate","pos":[30,-20.6,0],"turn":15},{"piece":"shelf","pos":[24.5,-4.0,5.2],"turn":90},{"piece":"divan","pos":[4.0,-1.7,12.06],"turn":0},{"piece":"divan","pos":[1.7,-12.0,12.06],"turn":90},{"piece":"divan","pos":[22.3,-4.0,12.06],"turn":-90},{"piece":"divan","pos":[4.0,-22.3,12.06],"turn":180},{"piece":"divan","pos":[20.0,-22.3,12.06],"turn":180},{"piece":"rug","pos":[4.8,-5.2,12.06],"turn":0},{"piece":"rug","pos":[20,-12,12.06],"turn":90},{"piece":"rug","pos":[12,-20.4,12.06],"turn":0},{"piece":"tea_table","pos":[4.8,-5.4,12.06],"turn":35},{"piece":"tea_table","pos":[4.6,-20.4,12.06],"turn":35},{"piece":"tea_table","pos":[19.4,-20.4,12.06],"turn":35},{"piece":"lantern","pos":[4,-12,22.4],"turn":0.0},{"piece":"lantern","pos":[20,-4,22.4],"turn":0.0},{"piece":"lantern","pos":[4,-20,22.4],"turn":0.0},{"piece":"lantern","pos":[20,-20,22.4],"turn":0.0},{"piece":"pergola","pos":[28.0,-4.0,12.06],"turn":0.0},{"piece":"pergola","pos":[28.0,-12.0,12.06],"turn":0.0},{"piece":"rug","pos":[28,-8,12.06],"turn":90},{"piece":"tea_table","pos":[28,-8,12.06],"turn":0.0},{"piece":"divan","pos":[28.0,-1.7,12.06],"turn":0},{"piece":"pot_round","pos":[30.6,-22,12.06],"turn":0.0},{"piece":"vase","pos":[26.2,-22.6,12.06],"turn":0.0},{"piece":"rug","pos":[12,-28,12.06],"turn":0.0},{"piece":"tea_table","pos":[5,-28,12.06],"turn":0.0},{"piece":"pot_tall","pos":[22,-30.4,12.06],"turn":0.0},{"piece":"sign_tea","pos":[8,-32.5,9.6],"turn":0.0},{"piece":"lantern_wall","pos":[16,-32.5,8.6],"turn":0.0},{"piece":"lantern_wall","pos":[8.6,-24.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-24.5,8.6],"turn":0},{"piece":"banner","pos":[8,-24.5,22.6],"turn":0.0},{"piece":"banner","pos":[16,-24.5,22.6],"turn":0.0},{"piece":"banner","pos":[-0.5,-12,22.6],"turn":-90},{"piece":"bougainvillea","pos":[20,-32.5,15.0],"turn":0.0},{"piece":"bougainvillea","pos":[32.5,-20,15.0],"turn":90},{"piece":"bougainvillea","pos":[4,0.5,27.0],"turn":180},{"piece":"lantern_wall","pos":[32.5,-8.4,8.6],"turn":90}],"fills":[{"pos":[12.0,-12.0,19.0]}]},"townwall":{"name":"townwall","title":"TownWall","size":[320.0,320.0],"placements":[{"piece":"townwall","pos":[12.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[20.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[28.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[36.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[44.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[52.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[60.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[68.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[76.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[84.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[92.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[100.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[108.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[116.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[124.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[132.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[140.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[148.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[156.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[164.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[172.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[180.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[188.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[196.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[204.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[212.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[220.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[228.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[236.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[244.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[252.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[260.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[268.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[276.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[284.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[292.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[300.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[308.0,-6.75,0.0],"turn":0},{"piece":"townwall_tower","pos":[60.0,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[124.0,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[196.0,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[252.0,-5.3,0.0],"turn":0},{"piece":"townwall","pos":[12.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[20.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[28.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[36.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[44.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[52.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[60.0,-313.25,0.0],"turn":180},{"piece":"towngate","pos":[68.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[76.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[84.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[92.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[100.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[108.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[116.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[124.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[132.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[140.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[148.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[156.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[164.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[172.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[180.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[188.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[196.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[204.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[212.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[220.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[228.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[236.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[244.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[252.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[260.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[268.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[276.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[284.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[292.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[300.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[308.0,-313.25,0.0],"turn":180},{"piece":"townwall_tower","pos":[52.0,-314.7,0.0],"turn":180},{"piece":"townwall_tower","pos":[84.0,-314.7,0.0],"turn":180},{"piece":"townwall_tower","pos":[140.0,-314.7,0.0],"turn":180},{"piece":"townwall_tower","pos":[212.0,-314.7,0.0],"turn":180},{"piece":"townwall_tower","pos":[268.0,-314.7,0.0],"turn":180},{"piece":"townwall","pos":[6.75,-12.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-20.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-28.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-36.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-44.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-52.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-60.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-68.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-76.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-84.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-92.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-100.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-108.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-116.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-124.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-132.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-140.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-148.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-156.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-164.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-172.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-180.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-188.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-196.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-204.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-212.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-220.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-228.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-236.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-244.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-252.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-260.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-268.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-276.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-284.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-292.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-300.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-308.0,0.0],"turn":90},{"piece":"townwall_tower","pos":[5.3,-52.0,0.0],"turn":90},{"piece":"townwall_tower","pos":[5.3,-116.0,0.0],"turn":90},{"piece":"townwall_tower","pos":[5.3,-172.0,0.0],"turn":90},{"piece":"townwall_tower","pos":[5.3,-244.0,0.0],"turn":90},{"piece":"townwall","pos":[313.25,-12.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-20.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-28.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-36.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-44.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-52.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-60.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-68.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-76.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-84.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-92.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-100.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-108.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-116.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-124.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-132.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-140.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-148.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-156.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-164.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-172.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-180.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-188.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-196.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-204.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-212.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-220.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-228.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-236.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-244.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-252.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-260.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-268.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-276.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-284.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-292.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-300.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-308.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[314.7,-76.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[314.7,-140.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[314.7,-204.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[314.7,-268.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[5.3,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[5.3,-314.7,0.0],"turn":0},{"piece":"townwall_tower","pos":[314.7,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[314.7,-314.7,0.0],"turn":0}]}}]=]) :: any
+{"cistern":{"name":"cistern","title":"CisternHall","size":[64,56],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_b","pos":[60.0,-4.0,-0.49],"turn":270},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[36.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_a","pos":[60.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[60.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_channel","pos":[36.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[60.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[60.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_b","pos":[4.0,-44.0,-0.49],"turn":90},{"piece":"paving_c","pos":[12.0,-44.0,-0.49],"turn":180},{"piece":"paving_tiles","pos":[20.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_c","pos":[60.0,-44.0,-0.49],"turn":0},{"piece":"paving_a","pos":[4.0,-52.0,-0.49],"turn":180},{"piece":"paving_b","pos":[12.0,-52.0,-0.49],"turn":270},{"piece":"paving_tiles","pos":[20.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_b","pos":[60.0,-52.0,-0.49],"turn":90},{"piece":"wall2_door","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[36.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[44.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[52.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[56.0,-4.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[56.0,-12.0,0.0],"turn":90},{"piece":"wall2_window","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[60.0,-16.0,0.0],"turn":180},{"piece":"wall2_door","pos":[64.0,-20.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-28.0,0.0],"turn":90},{"piece":"wall2_door","pos":[4.0,-40.0,0.0],"turn":0},{"piece":"wall2_door","pos":[0.0,-36.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-40.0,0.0],"turn":0},{"piece":"wall2_window","pos":[60.0,-40.0,0.0],"turn":0},{"piece":"wall2_window","pos":[64.0,-36.0,0.0],"turn":90},{"piece":"wall2_door","pos":[16.0,-44.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[56.0,-44.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[20.0,-56.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[16.0,-52.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[28.0,-56.0,0.0],"turn":0},{"piece":"wall2_door","pos":[36.0,-56.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[44.0,-56.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[52.0,-56.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[56.0,-52.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-56.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-56.0,0.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-52.0,11.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[36.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[44.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[52.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[56.0,-4.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-12.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[60.0,-16.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[64.0,-20.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-28.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-40.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-36.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-40.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[60.0,-40.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[64.0,-36.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[16.0,-44.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-44.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[20.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[16.0,-52.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[28.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[36.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[44.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[52.0,-56.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[56.0,-52.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-56.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-56.0,12.0],"turn":0.0},{"piece":"well","pos":[28.0,-4.0,0.01],"turn":0.0},{"piece":"pillar","pos":[12.0,-12.0,0.01],"turn":0.0},{"piece":"pillar","pos":[44.0,-12.0,0.01],"turn":0.0},{"piece":"pillar","pos":[28.0,-20.0,0.01],"turn":0.0},{"piece":"pillar","pos":[12.0,-28.0,0.01],"turn":0.0},{"piece":"pillar","pos":[44.0,-28.0,0.01],"turn":0.0},{"piece":"pillar","pos":[36.0,-44.0,0.01],"turn":0.0},{"piece":"vat_indigo","pos":[4.0,-52.0,0.01],"turn":0.0},{"piece":"wall2_arcade","pos":[12.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[12.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[20.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[20.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[28.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[28.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[36.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[36.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[44.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[44.0,-24.0,0.0],"turn":0},{"piece":"sign_drop","pos":[25.0,0.5,9.6],"turn":180},{"piece":"spout","pos":[20.0,-0.5,0.01],"turn":0},{"piece":"spout","pos":[36.0,-0.5,0.01],"turn":0},{"piece":"pot_tall","pos":[9.5,-38.6,0.01],"turn":0},{"piece":"pot_round","pos":[12.0,-38.6,0.01],"turn":0},{"piece":"pot_tall","pos":[14.4,-38.6,0.01],"turn":0},{"piece":"counter","pos":[54.55,-52.0,0.01],"turn":-90},{"piece":"shelf","pos":[55.5,-52.0,5.4],"turn":-90},{"piece":"barrel","pos":[17.8,-50.6,0.01],"turn":0},{"piece":"barrel","pos":[17.8,-53.4,0.01],"turn":0},{"piece":"pot_round","pos":[26.8,-54.6,0.01],"turn":0},{"piece":"pot_tall","pos":[29.4,-54.6,0.01],"turn":0},{"piece":"lantern","pos":[12.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-20.0,10.4],"turn":0.0},{"piece":"lantern","pos":[36.0,-20.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-20.0,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-36.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-36.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-52.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-52.0,10.4],"turn":0.0},{"piece":"lantern_wall","pos":[0.6,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[55.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[-0.5,-39.4,8.6],"turn":-90},{"piece":"lantern_wall","pos":[39.4,-56.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[64.5,-16.6,8.6],"turn":90},{"piece":"banner","pos":[28.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[28.0,-56.5,9.7],"turn":0},{"piece":"vat_indigo","pos":[20.0,-20.0,12.06],"turn":0.0},{"piece":"vat_indigo","pos":[28.0,-20.0,12.06],"turn":0.0},{"piece":"vat_indigo","pos":[36.0,-20.0,12.06],"turn":0.0}]},"courtyard":{"name":"courtyard","title":"CourtyardHouse","size":[56,72],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-60.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[52.0,-68.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-36.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-44.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-52.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[36.0,-52.0,-0.49],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[36.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[44.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[52.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[56.0,-4.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0},{"piece":"wall2_door","pos":[28.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[36.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[56.0,-12.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[16.0,-20.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[40.0,-20.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[56.0,-20.0,0.0],"turn":90},{"piece":"wall2_window","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[16.0,-28.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[40.0,-28.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[56.0,-28.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[0.0,-36.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[16.0,-36.0,0.0],"turn":90},{"piece":"wall2_door","pos":[40.0,-36.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[56.0,-36.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-44.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[16.0,-44.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[40.0,-44.0,0.0],"turn":-90},{"piece":"wall2_window","pos":[56.0,-44.0,0.0],"turn":90},{"piece":"wall2_door","pos":[0.0,-52.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[16.0,-52.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[40.0,-52.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[56.0,-52.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-60.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[20.0,-56.0,0.0],"turn":180},{"piece":"wall2_door","pos":[28.0,-56.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[36.0,-56.0,0.0],"turn":180},{"piece":"wall2_door","pos":[56.0,-60.0,0.0],"turn":90},{"piece":"wall2_window","pos":[4.0,-72.0,0.0],"turn":0},{"piece":"wall2_window","pos":[0.0,-68.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-72.0,0.0],"turn":0},{"piece":"wall2_door","pos":[20.0,-72.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[28.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[36.0,-72.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[44.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[52.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[56.0,-68.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-40.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-48.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-56.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-56.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-56.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-72.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-72.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-72.0,0.0],"turn":0.0},{"piece":"corner2","pos":[56.0,-72.0,0.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-68.0,11.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[36.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[20.0,-16.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[28.0,-16.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[36.0,-16.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-20.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-20.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-20.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-28.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-28.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-28.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-36.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-36.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-36.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-36.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-44.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-44.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-44.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-44.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-52.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-52.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-52.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[56.0,-52.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-60.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[20.0,-56.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[28.0,-56.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[36.0,-56.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[56.0,-60.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-68.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[20.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[28.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[36.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[44.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[52.0,-72.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[56.0,-68.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-40.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-48.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-56.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40.0,-56.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-56.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-72.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-72.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40.0,-72.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56.0,-72.0,12.0],"turn":0.0},{"piece":"wall2_upper_window","pos":[44.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[44.0,-0.0,24.0],"turn":180},{"piece":"wall2_upper","pos":[52.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[52.0,-0.0,24.0],"turn":180},{"piece":"wall2_upper_window","pos":[56.0,-4.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[56.0,-4.0,24.0],"turn":90},{"piece":"wall2_upper","pos":[56.0,-12.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[56.0,-12.0,24.0],"turn":90},{"piece":"wall2_upper_window","pos":[52.0,-16.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[52.0,-16.0,24.0],"turn":0},{"piece":"wall2_upper","pos":[44.0,-16.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[44.0,-16.0,24.0],"turn":0},{"piece":"wall2_upper","pos":[40.0,-4.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[40.0,-4.0,24.0],"turn":-90},{"piece":"wall2_upper_door","pos":[40.0,-12.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[40.0,-12.0,24.0],"turn":-90},{"piece":"corner2_upper","pos":[40,0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40,0,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[40,-16,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40,-16,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[56,0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56,0,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[56,-16,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[56,-16,24.0],"turn":0.0},{"piece":"floor","pos":[52.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[52.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[44.0,-12.0,23.0],"turn":0.0},{"piece":"divan","pos":[54.3,-12.0,12.06],"turn":-90},{"piece":"rug","pos":[48.0,-8.0,12.06],"turn":0},{"piece":"tea_table","pos":[54.2,-1.8,12.06],"turn":0},{"piece":"pot_round","pos":[41.5,-1.5,12.06],"turn":0},{"piece":"lantern_wall","pos":[44.0,-15.5,20.6],"turn":180},{"piece":"divan","pos":[4.0,-1.7,0.01],"turn":0},{"piece":"divan","pos":[28.0,-1.7,0.01],"turn":0},{"piece":"divan","pos":[36.0,-1.7,0.01],"turn":0},{"piece":"divan","pos":[1.7,-12.0,0.01],"turn":90},{"piece":"tea_table","pos":[12.0,-1.8,0.01],"turn":20},{"piece":"vase","pos":[14.7,-1.2,0.01],"turn":0},{"piece":"rug","pos":[32,-6.6,0.01],"turn":0},{"piece":"rug","pos":[7,-10,0.01],"turn":90},{"piece":"shelf","pos":[20.0,-15.5,5.2],"turn":180},{"piece":"counter","pos":[54.55,-12.0,0.01],"turn":-90},{"piece":"shelf","pos":[55.5,-12.0,5.4],"turn":-90},{"piece":"shelf","pos":[44.0,-0.5,5.2],"turn":0},{"piece":"pot_tall","pos":[54.5,-1.5,0.01],"turn":0},{"piece":"barrel","pos":[41.8,-1.8,0.01],"turn":0},{"piece":"divan","pos":[1.7,-20.0,0.01],"turn":90},{"piece":"divan","pos":[1.7,-28.0,0.01],"turn":90},{"piece":"divan","pos":[1.7,-44.0,0.01],"turn":90},{"piece":"tea_table","pos":[1.8,-36.0,0.01],"turn":40},{"piece":"pot_round","pos":[1.4,-33.3,0.01],"turn":0},{"piece":"rug","pos":[6.6,-24,0.01],"turn":90},{"piece":"rug","pos":[6.6,-44,0.01],"turn":90},{"piece":"shelf","pos":[15.5,-28.0,5.2],"turn":-90},{"piece":"barrel","pos":[54.2,-25.8,0.01],"turn":0},{"piece":"barrel","pos":[54.2,-28.6,0.01],"turn":0},{"piece":"pot_tall","pos":[54.5,-31.0,0.01],"turn":0},{"piece":"shelf","pos":[55.5,-36.0,5.2],"turn":-90},{"piece":"pot_round","pos":[54.5,-35.0,0.01],"turn":0},{"piece":"vase","pos":[54.7,-37.4,0.01],"turn":0},{"piece":"counter","pos":[54.55,-52.0,0.01],"turn":-90},{"piece":"shelf","pos":[55.5,-52.0,5.4],"turn":-90},{"piece":"shelf","pos":[40.5,-28.0,5.2],"turn":90},{"piece":"rug","pos":[48,-36,0.01],"turn":90},{"piece":"divan","pos":[28.0,-70.3,0.01],"turn":180},{"piece":"divan","pos":[36.0,-70.3,0.01],"turn":180},{"piece":"divan","pos":[1.7,-68.0,0.01],"turn":90},{"piece":"divan","pos":[1.7,-60.0,0.01],"turn":90},{"piece":"tea_table","pos":[44.0,-70.2,0.01],"turn":15},{"piece":"tea_table","pos":[12.0,-70.2,0.01],"turn":55},{"piece":"pot_tall","pos":[54.5,-70.5,0.01],"turn":0},{"piece":"vase","pos":[52.4,-70.9,0.01],"turn":0},{"piece":"rug","pos":[32,-65.4,0.01],"turn":0},{"piece":"rug","pos":[7,-62,0.01],"turn":90},{"piece":"shelf","pos":[20.0,-56.5,5.2],"turn":0},{"piece":"pergola","pos":[28.0,-67.7,12.06],"turn":0.0},{"piece":"pergola","pos":[36.0,-67.7,12.06],"turn":0.0},{"piece":"rug","pos":[32,-67.5,12.06],"turn":0},{"piece":"lantern","pos":[12.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[36.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[4.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-28.0,10.4],"turn":0.0},{"piece":"lantern","pos":[4.0,-44.0,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-60.0,10.4],"turn":0.0},{"piece":"lantern","pos":[36.0,-68.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-60.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-44.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-28.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-12.0,10.4],"turn":0.0},{"piece":"tree","pos":[28.0,-28.0,0.01],"turn":0.0},{"piece":"well","pos":[28.0,-36.0,0.01],"turn":0.0},{"piece":"tree","pos":[20.0,-52.0,0.01],"turn":0.0},{"piece":"pot_tall","pos":[17.4,-17.4,0.01],"turn":0},{"piece":"pot_round","pos":[19.2,-17.2,0.01],"turn":0},{"piece":"vase","pos":[38.7,-17.3,0.01],"turn":0},{"piece":"pot_round","pos":[38.6,-54.6,0.01],"turn":0},{"piece":"pot_tall","pos":[36.8,-54.8,0.01],"turn":0},{"piece":"lantern_wall","pos":[20.0,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[36.0,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[20.0,-55.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[36.0,-55.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[16.5,-28.0,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-44.0,8.6],"turn":90},{"piece":"lantern_wall","pos":[39.5,-28.0,8.6],"turn":-90},{"piece":"lantern_wall","pos":[39.5,-44.0,8.6],"turn":-90},{"piece":"bougainvillea","pos":[36,-16.5,15.0],"turn":0},{"piece":"bougainvillea","pos":[16.5,-44,15.0],"turn":90},{"piece":"rack_saffron","pos":[12.0,-8.0,12.06],"turn":0},{"piece":"rack_red","pos":[20.0,-8.0,12.06],"turn":0},{"piece":"rack_plum","pos":[28.0,-8.0,12.06],"turn":0},{"piece":"tree","pos":[3.6,-20.0,12.06],"turn":0},{"piece":"tree","pos":[3.6,-52.0,12.06],"turn":0},{"piece":"pot_tall","pos":[1.4,-26.5,12.06],"turn":0},{"piece":"pot_round","pos":[1.4,-29.8,12.06],"turn":0},{"piece":"vase","pos":[1.4,-35.4,12.06],"turn":0},{"piece":"pot_round","pos":[1.4,-42.0,12.06],"turn":0},{"piece":"pot_tall","pos":[1.4,-45.2,12.06],"turn":0},{"piece":"tea_table","pos":[31.6,-68.0,12.06],"turn":0},{"piece":"divan","pos":[20.0,-70.1,12.06],"turn":180},{"piece":"divan","pos":[44.0,-70.1,12.06],"turn":180},{"piece":"sacks","pos":[52.0,-18.6,12.06],"turn":0},{"piece":"barrel","pos":[42.6,-17.8,12.06],"turn":0},{"piece":"barrel","pos":[45.3,-17.8,12.06],"turn":0},{"piece":"lantern_wall","pos":[39.5,-15.0,20.6],"turn":-90},{"piece":"lantern_wall","pos":[55.0,-16.5,20.6],"turn":0},{"piece":"lantern_wall","pos":[23.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[16.6,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[16.6,-72.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[23.4,-72.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[56.5,-16.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[56.5,-56.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[-0.5,-55.4,8.6],"turn":-90},{"piece":"banner","pos":[4.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[36.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[-0.5,-36.0,9.7],"turn":-90},{"piece":"banner","pos":[36.0,-72.5,9.7],"turn":0},{"piece":"banner","pos":[52.0,-72.5,9.7],"turn":0},{"piece":"banner","pos":[56.5,-36.0,9.7],"turn":90}]},"dyeworks":{"name":"dyeworks","title":"DyeWorks","size":[64,72],"placements":[{"piece":"paving_bricks","pos":[4.0,-4.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[12.0,-4.0,-0.49],"turn":90},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-4.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-4.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[4.0,-12.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[12.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[36.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-12.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-12.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[4.0,-20.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[12.0,-20.0,-0.49],"turn":270},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[36.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-20.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-20.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[4.0,-28.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[12.0,-28.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[20.0,-28.0,-0.49],"turn":270},{"piece":"paving_dyed","pos":[28.0,-28.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[36.0,-28.0,-0.49],"turn":90},{"piece":"paving_tiles","pos":[44.0,-28.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-28.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-28.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[4.0,-36.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[12.0,-36.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[20.0,-36.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[28.0,-36.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[36.0,-36.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-36.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-36.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-36.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[4.0,-44.0,-0.49],"turn":270},{"piece":"paving_dyed","pos":[12.0,-44.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[20.0,-44.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[28.0,-44.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[36.0,-44.0,-0.49],"turn":270},{"piece":"paving_tiles","pos":[44.0,-44.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-44.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-44.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[4.0,-52.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[12.0,-52.0,-0.49],"turn":270},{"piece":"paving_dyed","pos":[20.0,-52.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[28.0,-52.0,-0.49],"turn":90},{"piece":"paving_bricks","pos":[36.0,-52.0,-0.49],"turn":180},{"piece":"paving_tiles","pos":[44.0,-52.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-52.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-52.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[4.0,-60.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[12.0,-60.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[20.0,-60.0,-0.49],"turn":270},{"piece":"paving_dyed","pos":[28.0,-60.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[36.0,-60.0,-0.49],"turn":90},{"piece":"paving_tiles","pos":[44.0,-60.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-60.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-60.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[4.0,-68.0,-0.49],"turn":0},{"piece":"paving_dyed","pos":[12.0,-68.0,-0.49],"turn":90},{"piece":"paving_dyed","pos":[20.0,-68.0,-0.49],"turn":180},{"piece":"paving_dyed","pos":[28.0,-68.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[36.0,-68.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[44.0,-68.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[52.0,-68.0,-0.49],"turn":0},{"piece":"paving_tiles","pos":[60.0,-68.0,-0.49],"turn":0},{"piece":"wall2_door","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[16.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[36.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[44.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[52.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[60.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[64.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-12.0,0.0],"turn":90},{"piece":"wall2_window","pos":[20.0,-24.0,0.0],"turn":0},{"piece":"wall2_window","pos":[16.0,-20.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[28.0,-24.0,0.0],"turn":0},{"piece":"wall2_door","pos":[36.0,-24.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[64.0,-20.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[40.0,-28.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-28.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[40.0,-36.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-36.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[40.0,-44.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[64.0,-44.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[40.0,-52.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[64.0,-52.0,0.0],"turn":90},{"piece":"wall2_door","pos":[40.0,-60.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[64.0,-60.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[44.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[40.0,-68.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[52.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[60.0,-72.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[64.0,-68.0,0.0],"turn":90},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[48.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-48.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-72.0,0.0],"turn":0.0},{"piece":"corner2","pos":[64.0,-72.0,0.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[36.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-36.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-44.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-52.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-60.0,11.0],"turn":0.0},{"piece":"floor","pos":[44.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[52.0,-68.0,11.0],"turn":0.0},{"piece":"floor","pos":[60.0,-68.0,11.0],"turn":0.0},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[16.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[36.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[44.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[52.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[60.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[64.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[16.0,-12.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-12.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[20.0,-24.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[16.0,-20.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[28.0,-24.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[36.0,-24.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[64.0,-20.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-28.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-28.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-36.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-36.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-44.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-44.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[40.0,-52.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[64.0,-52.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[48.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64.0,-48.0,12.0],"turn":0.0},{"piece":"wall2_upper","pos":[44.0,-56.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[44.0,-56.0,24.0],"turn":180},{"piece":"wall2_upper_door","pos":[52.0,-56.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[52.0,-56.0,24.0],"turn":180},{"piece":"wall2_upper","pos":[60.0,-56.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[60.0,-56.0,24.0],"turn":180},{"piece":"wall2_upper_window","pos":[44.0,-72.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[44.0,-72.0,24.0],"turn":0},{"piece":"wall2_upper","pos":[52.0,-72.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[52.0,-72.0,24.0],"turn":0},{"piece":"wall2_upper_window","pos":[60.0,-72.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[60.0,-72.0,24.0],"turn":0},{"piece":"wall2_upper","pos":[40.0,-60.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[40.0,-60.0,24.0],"turn":-90},{"piece":"wall2_upper_window","pos":[40.0,-68.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[40.0,-68.0,24.0],"turn":-90},{"piece":"wall2_upper_window","pos":[64.0,-60.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[64.0,-60.0,24.0],"turn":90},{"piece":"wall2_upper","pos":[64.0,-68.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[64.0,-68.0,24.0],"turn":90},{"piece":"corner2_upper","pos":[40,-56,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40,-56,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[40,-72,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[40,-72,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[64,-56,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64,-56,24.0],"turn":0.0},{"piece":"corner2_upper","pos":[64,-72,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[64,-72,24.0],"turn":0.0},{"piece":"floor","pos":[52.0,-60.0,23.0],"turn":0.0},{"piece":"floor","pos":[60.0,-60.0,23.0],"turn":0.0},{"piece":"floor","pos":[52.0,-68.0,23.0],"turn":0.0},{"piece":"floor","pos":[60.0,-68.0,23.0],"turn":0.0},{"piece":"floor","pos":[44.0,-60.0,23.0],"turn":0.0},{"piece":"floor","pos":[44.0,-68.0,23.0],"turn":0.0},{"piece":"divan","pos":[52.0,-70.3,12.06],"turn":180},{"piece":"rug","pos":[52,-62.5,12.06],"turn":0},{"piece":"tea_table","pos":[62.2,-57.8,12.06],"turn":0},{"piece":"counter","pos":[41.45,-60.0,12.06],"turn":90},{"piece":"shelf","pos":[40.5,-60.0,17.4],"turn":90},{"piece":"lantern_wall","pos":[63.5,-68.0,20.6],"turn":-90},{"piece":"rack_saffron","pos":[4.0,-4.0,0.01],"turn":90},{"piece":"rack_plum","pos":[4.0,-12.0,0.01],"turn":90},{"piece":"bolts","pos":[36.0,-12.0,0.01],"turn":90},{"piece":"bolts","pos":[52.0,-20.0,0.01],"turn":0},{"piece":"bolts","pos":[4.0,-28.0,0.01],"turn":270},{"piece":"rack_red","pos":[28.0,-28.0,0.01],"turn":0},{"piece":"bolts","pos":[4.0,-36.0,0.01],"turn":0},{"piece":"vat","pos":[20.0,-36.0,0.01],"turn":0.0},{"piece":"counter","pos":[52.0,-36.0,0.01],"turn":90},{"piece":"bolts","pos":[4.0,-44.0,0.01],"turn":90},{"piece":"vat_indigo","pos":[12.0,-44.0,0.01],"turn":0.0},{"piece":"rack_saffron","pos":[36.0,-44.0,0.01],"turn":90},{"piece":"vat_saffron","pos":[12.0,-52.0,0.01],"turn":0.0},{"piece":"rack_plum","pos":[28.0,-52.0,0.01],"turn":0},{"piece":"rack_red","pos":[4.0,-60.0,0.01],"turn":90},{"piece":"sacks","pos":[20.0,-60.0,0.01],"turn":20},{"piece":"rack_saffron","pos":[4.0,-68.0,0.01],"turn":90},{"piece":"vat_plum","pos":[20.0,-68.0,0.01],"turn":0.0},{"piece":"shelf","pos":[28.0,-0.5,5.2],"turn":0},{"piece":"shelf","pos":[44.0,-0.5,5.2],"turn":0},{"piece":"barrel","pos":[50.6,-1.8,0.01],"turn":0},{"piece":"barrel","pos":[53.3,-1.8,0.01],"turn":0},{"piece":"counter","pos":[62.55,-12.0,0.01],"turn":-90},{"piece":"shelf","pos":[63.5,-12.0,5.4],"turn":-90},{"piece":"shelf","pos":[16.5,-12.0,5.2],"turn":90},{"piece":"pot_tall","pos":[17.5,-14.3,0.01],"turn":0},{"piece":"pot_round","pos":[17.5,-10.0,0.01],"turn":0},{"piece":"shelf","pos":[28.0,-23.5,5.2],"turn":180},{"piece":"vase","pos":[30.2,-22.7,0.01],"turn":0},{"piece":"pot_tall","pos":[62.5,-1.5,0.01],"turn":0},{"piece":"rug","pos":[28.0,-12.0,0.01],"turn":0},{"piece":"shelf","pos":[40.5,-36.0,5.2],"turn":90},{"piece":"shelf","pos":[40.5,-52.0,5.2],"turn":90},{"piece":"barrel","pos":[62.2,-25.8,0.01],"turn":0},{"piece":"barrel","pos":[62.2,-28.8,0.01],"turn":0},{"piece":"pot_round","pos":[62.5,-42.4,0.01],"turn":0},{"piece":"vase","pos":[62.7,-45.2,0.01],"turn":0},{"piece":"counter","pos":[62.55,-68.0,0.01],"turn":-90},{"piece":"shelf","pos":[63.5,-68.0,5.4],"turn":-90},{"piece":"barrel","pos":[41.8,-70.2,0.01],"turn":0},{"piece":"pot_tall","pos":[62.5,-57.7,0.01],"turn":0},{"piece":"rug","pos":[52.0,-44.0,0.01],"turn":90},{"piece":"lantern","pos":[28.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[60.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-20.0,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-28.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-44.0,10.4],"turn":0.0},{"piece":"lantern","pos":[52.0,-52.0,10.4],"turn":0.0},{"piece":"lantern","pos":[44.0,-68.0,10.4],"turn":0.0},{"piece":"lantern","pos":[60.0,-68.0,10.4],"turn":0.0},{"piece":"sign_dye","pos":[28.0,-24.5,6.2],"turn":0},{"piece":"sign_dye","pos":[44.0,0.5,6.2],"turn":180},{"piece":"awning","pos":[39.5,-36.0,6.0],"turn":-90},{"piece":"awning","pos":[39.5,-52.0,6.0],"turn":-90},{"piece":"lantern_wall","pos":[16.6,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[15.5,-0.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[64.5,-48.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[55.4,-72.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[39.4,-24.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[39.5,-63.4,8.6],"turn":-90},{"piece":"banner","pos":[28.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[44.0,-72.5,9.7],"turn":0},{"piece":"rack_plum","pos":[28.0,-3.4,12.06],"turn":0},{"piece":"rack_saffron","pos":[36.0,-3.4,12.06],"turn":0},{"piece":"rack_red","pos":[44.0,-3.4,12.06],"turn":0},{"piece":"rack_red","pos":[28.0,-20.6,12.06],"turn":0},{"piece":"rack_plum","pos":[36.0,-20.6,12.06],"turn":0},{"piece":"rack_saffron","pos":[44.0,-20.6,12.06],"turn":0},{"piece":"bolts","pos":[44.0,-52.6,12.06],"turn":0},{"piece":"bolts","pos":[60.0,-52.6,12.06],"turn":90},{"piece":"lantern_wall","pos":[49.0,-55.5,20.6],"turn":180},{"piece":"bougainvillea","pos":[28,-24.5,15.0],"turn":0}]},"guardhouse":{"name":"guardhouse","title":"GuardHouse","size":[24.0,24.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"wall2_window","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[24.0,-4.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90},{"piece":"wall2_door","pos":[4.0,-24.0,0.0],"turn":0},{"piece":"wall2_door","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-24.0,0.0],"turn":0},{"piece":"wall2_window","pos":[20.0,-24.0,0.0],"turn":0},{"piece":"wall2_window","pos":[24.0,-20.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-24.0,0.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"parapet_crenel","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[24.0,-4.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[24.0,-12.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[4.0,-24.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"parapet_crenel","pos":[12.0,-24.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[20.0,-24.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[24.0,-20.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-24.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-24.0,12.0],"turn":0.0},{"piece":"counter","pos":[12.0,-1.45,0.01],"turn":0},{"piece":"shelf","pos":[12.0,-0.5,5.4],"turn":0},{"piece":"divan","pos":[22.3,-12.0,0.01],"turn":-90},{"piece":"divan","pos":[1.7,-12.0,0.01],"turn":90},{"piece":"crate","pos":[10.4,-21.7,0.01],"turn":180},{"piece":"barrel","pos":[13.8,-21.9,0.01],"turn":180},{"piece":"pot_tall","pos":[1.6,-1.6,0.01],"turn":0},{"piece":"pot_round","pos":[22.4,-22.4,0.01],"turn":0},{"piece":"rug","pos":[12.0,-12.0,0.01],"turn":0},{"piece":"lantern","pos":[4.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-20.0,10.4],"turn":0.0},{"piece":"lantern_wall","pos":[23.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[24.5,-0.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[-0.5,-23.4,8.6],"turn":-90},{"piece":"lantern_wall","pos":[0.6,-24.5,8.6],"turn":0},{"piece":"banner","pos":[12.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[24.5,-12.0,9.7],"turn":90},{"piece":"pergola","pos":[12.0,-12.0,12.06],"turn":0.0},{"piece":"rug","pos":[12.0,-12.0,12.06],"turn":0.0},{"piece":"crate","pos":[5.6,-2.4,12.06],"turn":0},{"piece":"barrel","pos":[2.3,-2.2,12.06],"turn":0},{"piece":"stack_crates","pos":[20.0,-21.3,12.06],"turn":180},{"piece":"divan","pos":[2.1,-20.0,12.06],"turn":90}]},"house_01_09":{"name":"house_01_09","title":"CharcoalShed","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"barrel","pos":[-2.05,-2.5,0.01],"turn":-90},{"piece":"barrel","pos":[-2.05,-5.3,0.01],"turn":-90},{"piece":"crate","pos":[-2.25,-10.7,0.01],"turn":-90},{"piece":"barrel","pos":[-2.05,-13.9,0.01],"turn":-90},{"piece":"stack_crates","pos":[2.7,-4.0,12.06],"turn":90},{"piece":"barrel","pos":[13.8,-5.45,12.06],"turn":-90},{"piece":"barrel","pos":[13.8,-2.55,12.06],"turn":-90},{"piece":"sacks","pos":[12.0,-13.1,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.1,-6.0,0.01],"turn":90}]},"house_01_18":{"name":"house_01_18","title":"TeaMerchantsHouse","size":[32.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[32.0,-4.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[32.0,-12.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[20.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[28.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"door2_teal","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[32.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"wall2_upper_shutter","pos":[32.0,-4.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_upper_window","pos":[32.0,-12.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_upper_shutter","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_upper","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_upper_shutter","pos":[20.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_upper_window","pos":[28.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"lantern","pos":[28.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[28.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2_upper","pos":[32.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[32.0,-4.0,24.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[32.0,-12.0,24.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[4.0,-16.0,24.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[12.0,-16.0,24.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[20.0,-16.0,24.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[28.0,-16.0,24.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_pierced","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[32.0,-16.0,24.0],"turn":0.0,"tint":[255,238,208]},{"piece":"sign_tea","pos":[15.0,-16.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"bougainvillea","pos":[32.5,-4.0,27.0],"turn":90},{"piece":"potted_plant","pos":[8.9,-17.6,0.01],"turn":0},{"piece":"potted_plant","pos":[15.1,-17.6,0.01],"turn":0},{"piece":"divan","pos":[33.95,-4.0,0.01],"turn":90},{"piece":"pergola","pos":[4.5,-4.0,24.06],"turn":0},{"piece":"rug","pos":[4.5,-4.0,24.06],"turn":0},{"piece":"tea_table","pos":[4.9,-4.3,24.06],"turn":25},{"piece":"rug","pos":[20.0,-4.0,24.06],"turn":0},{"piece":"vase","pos":[22.4,-1.6,24.06],"turn":0},{"piece":"pot_tall","pos":[2.1,-10.1,24.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,24.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,24.06],"turn":90},{"piece":"potted_plant","pos":[9.8,-14.1,24.06],"turn":180},{"piece":"potted_plant","pos":[14.0,-14.1,24.06],"turn":180},{"piece":"divan","pos":[20.0,-13.9,24.06],"turn":180},{"piece":"rug","pos":[28.0,-12.0,24.06],"turn":90},{"piece":"vase","pos":[25.6,-9.6,24.06],"turn":0},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[1.9,-4.0,0.01],"turn":90}]},"house_03_30":{"name":"house_03_30","title":"ClayStore","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"pot_tall","pos":[-1.9,-2.4,0.01],"turn":-90},{"piece":"pot_tall","pos":[-1.9,-5.5,0.01],"turn":-90},{"piece":"pot_rack","pos":[4.0,-1.8,12.06],"turn":0},{"piece":"pot_tall","pos":[13.9,-5.9,12.06],"turn":-90},{"piece":"pot_round","pos":[13.9,-3.4,12.06],"turn":-90},{"piece":"vase","pos":[14.3,-1.4,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_04_03":{"name":"house_04_03","title":"Watchtower","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,35.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,35.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,35.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,35.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper_window","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,24.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[12.0,-0.0,24.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[16.0,-4.0,24.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[16.0,-12.0,24.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-16.0,24.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[12.0,-16.0,24.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_upper_window","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[250,242,218]},{"piece":"lantern","pos":[4.0,-12.0,34.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[16.0,-16.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-0.0,36.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[12.0,-0.0,36.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[16.0,-4.0,36.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[16.0,-12.0,36.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-16.0,36.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[12.0,-16.0,36.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-4.0,36.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-12.0,36.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,36.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,0.0,36.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-16.0,36.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-16.0,36.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"banner","pos":[4.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[4.0,-16.5,9.7],"turn":0},{"piece":"banner","pos":[12.0,-16.5,33.7],"turn":0},{"piece":"crate","pos":[5.6,-2.4,36.06],"turn":0},{"piece":"barrel","pos":[2.3,-2.2,36.06],"turn":0},{"piece":"barrel","pos":[13.45,-2.2,36.06],"turn":0},{"piece":"barrel","pos":[10.55,-2.2,36.06],"turn":0},{"piece":"stack_crates","pos":[2.7,-12.0,36.06],"turn":90},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":10},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_04_06":{"name":"house_04_06","title":"Barracks","size":[32.0,32.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-28.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-28.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[32.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[32.0,-12.0,0.0],"turn":90},{"piece":"wall2_door","pos":[32.0,-20.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[32.0,-28.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"wall2_door","pos":[20.0,-32.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[28.0,-32.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[16.0,-20.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[16.0,-28.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[20.0,-32.0,0.0],"turn":0},{"piece":"door2_wood","pos":[32.0,-20.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-24.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-32.0,0.0],"turn":0.0},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper_shutter","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper","pos":[32.0,-4.0,12.0],"turn":90},{"piece":"wall2_upper_shutter","pos":[32.0,-12.0,12.0],"turn":90},{"piece":"wall2_upper","pos":[32.0,-20.0,12.0],"turn":90},{"piece":"wall2_upper_shutter","pos":[32.0,-28.0,12.0],"turn":90},{"piece":"wall2_upper","pos":[4.0,-16.0,12.0],"turn":0},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0},{"piece":"wall2_upper","pos":[20.0,-32.0,12.0],"turn":0},{"piece":"wall2_upper_window","pos":[28.0,-32.0,12.0],"turn":0},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"wall2_upper","pos":[16.0,-20.0,12.0],"turn":-90},{"piece":"wall2_upper_shutter","pos":[16.0,-28.0,12.0],"turn":-90},{"piece":"lantern","pos":[28.0,-28.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[32.0,0.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[16.0,-32.0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[32.0,-32.0,12.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180},{"piece":"parapet_plain","pos":[20.0,-0.0,24.0],"turn":180},{"piece":"parapet_plain","pos":[28.0,-0.0,24.0],"turn":180},{"piece":"parapet_plain","pos":[32.0,-4.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[32.0,-12.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[32.0,-20.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[32.0,-28.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-16.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[12.0,-16.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[20.0,-32.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[28.0,-32.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[16.0,-20.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[16.0,-28.0,24.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,0.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-16.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-32.0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,-32.0,24.0],"turn":0.0},{"piece":"lantern_wall","pos":[16.6,-32.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[23.4,-32.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[32.5,-16.6,8.6],"turn":90},{"piece":"banner","pos":[20.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[12.0,-16.5,9.7],"turn":0},{"piece":"banner","pos":[-0.5,-4.0,21.7],"turn":-90},{"piece":"divan","pos":[14.05,-20.0,0.01],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,24.06],"turn":0},{"piece":"vase","pos":[6.4,-6.4,24.06],"turn":0},{"piece":"divan","pos":[12.0,-2.1,24.06],"turn":0},{"piece":"rug","pos":[28.0,-4.0,24.06],"turn":0},{"piece":"vase","pos":[25.6,-6.4,24.06],"turn":0},{"piece":"pot_tall","pos":[2.1,-10.1,24.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,24.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,24.06],"turn":90},{"piece":"rug","pos":[28.0,-12.0,24.06],"turn":90},{"piece":"vase","pos":[25.6,-9.6,24.06],"turn":0},{"piece":"vase","pos":[17.7,-17.7,24.06],"turn":90},{"piece":"vase","pos":[17.7,-19.6,24.06],"turn":90},{"piece":"vase","pos":[17.7,-21.8,24.06],"turn":90},{"piece":"rug","pos":[20.0,-28.0,24.06],"turn":90},{"piece":"vase","pos":[22.4,-25.6,24.06],"turn":0},{"piece":"divan","pos":[28.0,-29.9,24.06],"turn":180},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":10},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_04_16":{"name":"house_04_16","title":"TeaStore","size":[40.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[28.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[36.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[40.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[28.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[36.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_door","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[40.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[32.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[40.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"awning","pos":[-0.5,-4.0,6.0],"turn":-90},{"piece":"awning","pos":[28.0,0.5,6.0],"turn":180},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[20.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[28.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[36.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[40.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[24.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[28.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[36.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[20.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_pierced","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[40.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[24.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[40.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[0.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[7.4,-16.5,8.6],"turn":0},{"piece":"baskets","pos":[4.7,1.4,0.01],"turn":180},{"piece":"vase","pos":[1.4,1.5,0.01],"turn":180},{"piece":"crate","pos":[-2.25,-2.7,0.01],"turn":-90},{"piece":"barrel","pos":[-2.05,-5.9,0.01],"turn":-90},{"piece":"vase","pos":[17.6,-17.5,0.01],"turn":0},{"piece":"vase","pos":[19.5,-17.5,0.01],"turn":0},{"piece":"vase","pos":[21.7,-17.5,0.01],"turn":0},{"piece":"rug","pos":[12.0,-4.0,12.06],"turn":0},{"piece":"baskets","pos":[12.0,-3.6,12.13],"turn":0},{"piece":"baskets","pos":[20.6,-1.5,12.06],"turn":0},{"piece":"vase","pos":[17.4,-1.7,12.06],"turn":0},{"piece":"sacks","pos":[28.0,-5.1,12.06],"turn":180},{"piece":"rug","pos":[36.0,-4.0,12.06],"turn":90},{"piece":"baskets","pos":[36.0,-3.6,12.13],"turn":90},{"piece":"vase","pos":[1.7,-9.7,12.06],"turn":90},{"piece":"vase","pos":[1.7,-11.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-13.8,12.06],"turn":90},{"piece":"baskets","pos":[22.5,-12.6,12.06],"turn":-90},{"piece":"vase","pos":[22.3,-9.4,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_04_22":{"name":"house_04_22","title":"Inn","size":[24.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[24.0,-4.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[4.0,-8.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[8.0,-12.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"door2_teal","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[20.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_upper_window","pos":[24.0,-4.0,12.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[24.0,-12.0,12.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[20.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_upper_window","pos":[8.0,-4.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"wall2_upper_shutter","pos":[8.0,-12.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"lantern","pos":[20.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2_upper","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2_upper","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2_upper","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[4.0,-8.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[12.0,-0.0,24.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[20.0,-0.0,24.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[24.0,-4.0,24.0],"turn":90,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[24.0,-12.0,24.0],"turn":90,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[12.0,-16.0,24.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[20.0,-16.0,24.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[8.0,-4.0,24.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_pierced","pos":[8.0,-12.0,24.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[8.0,0.0,24.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[24.0,0.0,24.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[8.0,-16.0,24.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[24.0,-16.0,24.0],"turn":0.0,"tint":[255,228,232]},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"banner","pos":[20.0,0.5,9.7],"turn":180},{"piece":"bougainvillea","pos":[12.0,-16.5,27.0],"turn":0},{"piece":"divan","pos":[6.05,-12.0,0.01],"turn":-90},{"piece":"potted_plant","pos":[8.9,-17.6,0.01],"turn":0},{"piece":"potted_plant","pos":[15.1,-17.6,0.01],"turn":0},{"piece":"divan","pos":[4.0,-2.1,12.06],"turn":0},{"piece":"tree","pos":[19.7,-4.3,24.06],"turn":90},{"piece":"potted_plant","pos":[9.8,-14.1,24.06],"turn":180},{"piece":"potted_plant","pos":[14.0,-14.1,24.06],"turn":180},{"piece":"pot_tall","pos":[21.9,-13.9,24.06],"turn":-90},{"piece":"pot_round","pos":[21.9,-11.4,24.06],"turn":-90},{"piece":"vase","pos":[22.3,-9.4,24.06],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_04_34":{"name":"house_04_34","title":"MasterPotter","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_shutter","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_upper_window","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_upper","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_upper_shutter","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_upper","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[16.0,-4.0,24.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[16.0,-12.0,24.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-16.0,24.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[12.0,-16.0,24.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,-16.0,24.0],"turn":0.0,"tint":[250,228,190]},{"piece":"sign_pot","pos":[-0.5,-15.0,9.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"pot_tall","pos":[2.1,-17.9,0.01],"turn":0},{"piece":"pot_round","pos":[4.7,-17.95,0.01],"turn":0},{"piece":"vase","pos":[6.6,-17.5,0.01],"turn":0},{"piece":"pot_rack","pos":[12.0,1.65,0.01],"turn":180},{"piece":"pot_rack","pos":[4.0,-1.8,24.06],"turn":0},{"piece":"pot_tall","pos":[13.9,-2.1,24.06],"turn":0},{"piece":"pot_round","pos":[11.4,-2.1,24.06],"turn":0},{"piece":"vase","pos":[9.4,-1.7,24.06],"turn":0},{"piece":"pot_tall","pos":[2.5,-13.9,24.06],"turn":180},{"piece":"pot_tall","pos":[5.5,-13.9,24.06],"turn":180},{"piece":"pot_rack","pos":[4.0,-1.7,0.01],"turn":0},{"piece":"pot_tall","pos":[3.0,-5.6,0.01],"turn":0}]},"house_05_11":{"name":"house_05_11","title":"WatchmansHouse","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"door2_teal","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"potted_plant","pos":[9.6,-15.1,0.01],"turn":90},{"piece":"potted_plant","pos":[9.6,-8.9,0.01],"turn":90},{"piece":"tree","pos":[4.0,-4.3,12.06],"turn":180},{"piece":"potted_plant","pos":[1.8,-14.1,12.06],"turn":180},{"piece":"potted_plant","pos":[6.0,-14.1,12.06],"turn":180},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_06_38":{"name":"house_06_38","title":"GlazeStore","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-15.4,8.6],"turn":-90},{"piece":"pot_tall","pos":[2.4,-17.9,0.01],"turn":0},{"piece":"pot_tall","pos":[5.5,-17.9,0.01],"turn":0},{"piece":"barrel","pos":[2.2,-2.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-5.45,12.06],"turn":90},{"piece":"baskets","pos":[1.5,-11.4,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_07_03":{"name":"house_07_03","title":"Quartermaster","size":[24.0,24.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[24.0,-20.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-24.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_door","pos":[12.0,-24.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[20.0,-24.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[12.0,-24.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[24.0,-24.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[20.0,-16.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[24.0,-20.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-24.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[12.0,-24.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[20.0,-24.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-24.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[24.0,-24.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[8.6,-24.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-24.5,8.6],"turn":0},{"piece":"crate","pos":[18.25,-13.3,0.01],"turn":90},{"piece":"barrel","pos":[18.05,-10.1,0.01],"turn":90},{"piece":"barrel","pos":[26.05,-21.5,0.01],"turn":90},{"piece":"barrel","pos":[26.05,-18.7,0.01],"turn":90},{"piece":"pot_tall","pos":[13.9,-13.9,12.06],"turn":-90},{"piece":"pot_round","pos":[13.9,-11.4,12.06],"turn":-90},{"piece":"vase","pos":[14.3,-9.4,12.06],"turn":-90},{"piece":"barrel","pos":[2.2,-18.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-21.45,12.06],"turn":90},{"piece":"pot_tall","pos":[10.1,-21.9,12.06],"turn":180},{"piece":"pot_round","pos":[12.6,-21.9,12.06],"turn":180},{"piece":"vase","pos":[14.6,-22.3,12.06],"turn":180},{"piece":"crate","pos":[21.6,-21.6,12.06],"turn":-90},{"piece":"barrel","pos":[21.8,-18.3,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_07_14":{"name":"house_07_14","title":"ScribesHouse","size":[8.0,24.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,23.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[8.0,-20.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[4.0,-24.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"door2_teal","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,-24.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"wall2_upper_window","pos":[4.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[8.0,-4.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[8.0,-12.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[8.0,-20.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper_window","pos":[4.0,-24.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"lantern","pos":[4.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-20.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[0.0,-24.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[8.0,-24.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-4.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-12.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-20.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-24.0,24.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-20.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[8.0,0.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,-24.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[8.0,-24.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"divan","pos":[-1.95,-4.0,0.01],"turn":-90},{"piece":"tree","pos":[4.0,-4.3,24.06],"turn":0},{"piece":"potted_plant","pos":[6.1,-14.2,24.06],"turn":-90},{"piece":"potted_plant","pos":[6.1,-10.0,24.06],"turn":-90},{"piece":"pot_tall","pos":[2.1,-21.9,24.06],"turn":180},{"piece":"pot_round","pos":[4.6,-21.9,24.06],"turn":180},{"piece":"vase","pos":[6.6,-22.3,24.06],"turn":180},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_08_01":{"name":"house_08_01","title":"OilStore","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"pot_tall","pos":[2.4,-17.9,0.01],"turn":0},{"piece":"pot_tall","pos":[5.5,-17.9,0.01],"turn":0},{"piece":"vat_indigo","pos":[3.65,-4.35,12.06],"turn":0},{"piece":"barrel","pos":[2.55,-13.8,12.06],"turn":180},{"piece":"barrel","pos":[5.45,-13.8,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_08_23":{"name":"house_08_23","title":"Bakery","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[16.0,-12.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"door2_wood","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"awning","pos":[12.0,0.5,6.0],"turn":180},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"sign_bread","pos":[15.0,-16.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"baskets","pos":[12.7,1.4,0.01],"turn":180},{"piece":"vase","pos":[9.4,1.5,0.01],"turn":180},{"piece":"vase","pos":[-1.5,-9.6,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-11.5,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-13.7,0.01],"turn":-90},{"piece":"barrel","pos":[2.2,-2.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-5.45,12.06],"turn":90},{"piece":"baskets","pos":[1.5,-11.4,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"pot_tall","pos":[10.5,-13.9,12.06],"turn":180},{"piece":"pot_tall","pos":[13.5,-13.9,12.06],"turn":180},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_08_33":{"name":"house_08_33","title":"DryingLoft","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"pot_tall","pos":[17.9,-13.9,0.01],"turn":90},{"piece":"pot_round","pos":[17.95,-11.3,0.01],"turn":90},{"piece":"vase","pos":[17.5,-9.4,0.01],"turn":90},{"piece":"vase","pos":[1.6,-17.5,0.01],"turn":0},{"piece":"vase","pos":[3.5,-17.5,0.01],"turn":0},{"piece":"vase","pos":[5.7,-17.5,0.01],"turn":0},{"piece":"pot_rack","pos":[4.0,-1.8,12.06],"turn":0},{"piece":"pot_tall","pos":[2.1,-10.1,12.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"pot_tall","pos":[13.9,-13.5,12.06],"turn":-90},{"piece":"pot_tall","pos":[13.9,-10.5,12.06],"turn":-90},{"piece":"pot_rack","pos":[4.0,-1.7,0.01],"turn":0},{"piece":"pot_tall","pos":[3.0,-5.6,0.01],"turn":0}]},"house_09_09":{"name":"house_09_09","title":"CaptainsHouse","size":[24.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[24.0,-4.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"door2_teal","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[20.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[24.0,-4.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[24.0,-12.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[4.0,-16.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[12.0,-16.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[20.0,-16.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"lantern","pos":[20.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[4.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[12.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[20.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[24.0,-4.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[24.0,-12.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[4.0,-16.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[12.0,-16.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[20.0,-16.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[24.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[24.0,-16.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"banner","pos":[20.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[20.0,0.5,21.7],"turn":180},{"piece":"potted_plant","pos":[8.9,-17.6,0.01],"turn":0},{"piece":"potted_plant","pos":[15.1,-17.6,0.01],"turn":0},{"piece":"pergola","pos":[12.0,-4.5,24.06],"turn":0},{"piece":"rug","pos":[12.0,-4.5,24.06],"turn":0},{"piece":"tea_table","pos":[12.4,-4.8,24.06],"turn":25},{"piece":"divan","pos":[21.9,-4.0,24.06],"turn":-90},{"piece":"pot_tall","pos":[10.1,-13.9,24.06],"turn":180},{"piece":"pot_round","pos":[12.6,-13.9,24.06],"turn":180},{"piece":"vase","pos":[14.6,-14.3,24.06],"turn":180},{"piece":"potted_plant","pos":[17.8,-14.1,24.06],"turn":180},{"piece":"potted_plant","pos":[22.0,-14.1,24.06],"turn":180},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_09_28":{"name":"house_09_28","title":"PottersGuild","size":[16.0,40.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-36.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-36.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[16.0,-4.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_door","pos":[16.0,-20.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[8.0,-28.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[8.0,-36.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[12.0,-24.0,0.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[4.0,-40.0,0.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_door","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_shutter","pos":[0.0,-28.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-36.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"door2_wood","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[16.0,-20.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,-24.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[16.0,-24.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-32.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,-32.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-40.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,-40.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"awning","pos":[16.5,-4.0,6.0],"turn":90},{"piece":"awning","pos":[-0.5,-28.0,6.0],"turn":-90},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_upper_window","pos":[16.0,-4.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_upper_shutter","pos":[16.0,-12.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_upper","pos":[16.0,-20.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_upper_shutter","pos":[4.0,-24.0,12.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_upper","pos":[12.0,-24.0,12.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_upper_window","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_upper_shutter","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2_upper","pos":[0.0,-24.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2_upper","pos":[16.0,-24.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[8.0,-28.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[8.0,-36.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-40.0,12.0],"turn":0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-36.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,-40.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[8.0,-40.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[16.0,-4.0,24.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[16.0,-12.0,24.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[16.0,-20.0,24.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-24.0,24.0],"turn":0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[12.0,-24.0,24.0],"turn":0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-20.0,24.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,-24.0,24.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[16.0,-24.0,24.0],"turn":0.0,"tint":[240,206,190]},{"piece":"sign_pot","pos":[-0.5,-23.0,9.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-16.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[16.5,-16.6,8.6],"turn":90},{"piece":"pot_tall","pos":[9.9,-37.9,0.01],"turn":90},{"piece":"pot_round","pos":[9.95,-35.3,0.01],"turn":90},{"piece":"vase","pos":[9.5,-33.4,0.01],"turn":90},{"piece":"pot_rack","pos":[17.65,-12.0,0.01],"turn":90},{"piece":"pot_tall","pos":[9.9,-29.6,0.01],"turn":90},{"piece":"pot_tall","pos":[9.9,-26.5,0.01],"turn":90},{"piece":"pot_rack","pos":[1.8,-28.0,12.06],"turn":90},{"piece":"pot_tall","pos":[5.9,-37.9,12.06],"turn":-90},{"piece":"pot_round","pos":[5.9,-35.4,12.06],"turn":-90},{"piece":"vase","pos":[6.3,-33.4,12.06],"turn":-90},{"piece":"pot_rack","pos":[12.0,-1.8,24.06],"turn":0},{"piece":"pot_tall","pos":[2.1,-10.1,24.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,24.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,24.06],"turn":90},{"piece":"pot_tall","pos":[13.9,-13.5,24.06],"turn":-90},{"piece":"pot_tall","pos":[13.9,-10.5,24.06],"turn":-90},{"piece":"pot_rack","pos":[1.8,-20.0,24.06],"turn":90},{"piece":"pot_rack","pos":[4.0,-1.7,0.01],"turn":0},{"piece":"pot_tall","pos":[3.0,-5.6,0.01],"turn":0}]},"house_11_03":{"name":"house_11_03","title":"Armourer","size":[24.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[24.0,-4.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[4.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_door","pos":[12.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[20.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[20.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[24.0,-4.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[4.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[12.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[20.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[24.0,-8.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[20.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[24.0,-4.0,24.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-8.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-8.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[20.0,-8.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[24.0,0.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-8.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[24.0,-8.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[8.6,-8.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-8.5,8.6],"turn":0},{"piece":"crate","pos":[18.7,-10.25,0.01],"turn":0},{"piece":"barrel","pos":[21.9,-10.05,0.01],"turn":0},{"piece":"barrel","pos":[26.05,-5.5,0.01],"turn":90},{"piece":"barrel","pos":[26.05,-2.7,0.01],"turn":90},{"piece":"rack_saffron","pos":[4.0,-6.5,24.06],"turn":180},{"piece":"baskets","pos":[11.4,-6.5,24.06],"turn":180},{"piece":"vase","pos":[14.6,-6.3,24.06],"turn":180},{"piece":"rack_plum","pos":[20.0,-1.5,24.06],"turn":0},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_11_34":{"name":"house_11_34","title":"GlazeMixer","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"pot_tall","pos":[17.9,-5.6,0.01],"turn":90},{"piece":"pot_tall","pos":[17.9,-2.5,0.01],"turn":90},{"piece":"vase","pos":[1.6,-9.5,0.01],"turn":0},{"piece":"vase","pos":[3.5,-9.5,0.01],"turn":0},{"piece":"vase","pos":[5.7,-9.5,0.01],"turn":0},{"piece":"barrel","pos":[2.2,-2.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-5.45,12.06],"turn":90},{"piece":"baskets","pos":[12.6,-1.5,12.06],"turn":0},{"piece":"vase","pos":[9.4,-1.7,12.06],"turn":0},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_12_07":{"name":"house_12_07","title":"Cobbler","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[4.0,-8.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_door","pos":[12.0,-8.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"door2_wood","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"awning","pos":[12.0,0.5,6.0],"turn":180},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[4.0,-8.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[12.0,-8.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"lantern_wall","pos":[8.6,-8.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-8.5,8.6],"turn":0},{"piece":"divan","pos":[-1.95,-4.0,0.01],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,12.06],"turn":90},{"piece":"vase","pos":[6.4,-6.4,12.06],"turn":0},{"piece":"divan","pos":[12.0,-2.1,12.06],"turn":0},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_14_11":{"name":"house_14_11","title":"ShopRow","size":[8.0,48.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-36.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-36.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-44.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-44.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-20.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-28.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-36.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_shutter","pos":[8.0,-44.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-48.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_door","pos":[0.0,-28.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-36.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-44.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-24.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-32.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-32.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-40.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-40.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-48.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-48.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"awning","pos":[8.5,-4.0,6.0],"turn":90},{"piece":"awning","pos":[8.5,-12.0,6.0],"turn":90},{"piece":"awning","pos":[8.5,-20.0,6.0],"turn":90},{"piece":"awning","pos":[8.5,-36.0,6.0],"turn":90},{"piece":"awning","pos":[8.5,-44.0,6.0],"turn":90},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-20.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-28.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-36.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[8.0,-44.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-48.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-36.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-44.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-48.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[8.0,-48.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"sign_cloth","pos":[-0.5,-31.0,9.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-24.6,8.6],"turn":-90},{"piece":"baskets","pos":[-1.4,-11.3,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-14.6,0.01],"turn":-90},{"piece":"pot_rack","pos":[4.0,1.65,0.01],"turn":180},{"piece":"vase","pos":[9.5,-22.4,0.01],"turn":90},{"piece":"vase","pos":[9.5,-20.5,0.01],"turn":90},{"piece":"vase","pos":[9.5,-18.3,0.01],"turn":90},{"piece":"potted_plant","pos":[-1.6,-24.9,0.01],"turn":-90},{"piece":"potted_plant","pos":[-1.6,-31.1,0.01],"turn":-90},{"piece":"stack_crates","pos":[2.7,-12.0,12.06],"turn":90},{"piece":"rack_plum","pos":[1.5,-20.0,12.06],"turn":90},{"piece":"pot_tall","pos":[2.1,-26.1,12.06],"turn":90},{"piece":"pot_round","pos":[2.1,-28.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-30.6,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-42.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-45.45,12.06],"turn":90},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_14_14":{"name":"house_14_14","title":"MarketKiosk","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"door2_teal","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"awning","pos":[12.0,0.5,6.0],"turn":180},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[16.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[4.0,-16.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[12.0,-16.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"sign_drop","pos":[15.0,-16.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[8.6,-16.5,8.6],"turn":0},{"piece":"vase","pos":[17.5,-6.4,0.01],"turn":90},{"piece":"vase","pos":[17.5,-4.5,0.01],"turn":90},{"piece":"vase","pos":[17.5,-2.3,0.01],"turn":90},{"piece":"pot_tall","pos":[2.1,-2.1,12.06],"turn":90},{"piece":"pot_round","pos":[2.1,-4.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-6.6,12.06],"turn":90},{"piece":"divan","pos":[13.9,-4.0,12.06],"turn":-90},{"piece":"pot_tall","pos":[2.1,-13.9,12.06],"turn":180},{"piece":"pot_round","pos":[4.6,-13.9,12.06],"turn":180},{"piece":"vase","pos":[6.6,-14.3,12.06],"turn":180},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_19_36":{"name":"house_19_36","title":"MordantStore","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"barrel","pos":[2.5,-18.05,0.01],"turn":0},{"piece":"barrel","pos":[5.3,-18.05,0.01],"turn":0},{"piece":"bolts","pos":[4.0,-4.0,12.06],"turn":0},{"piece":"rack_plum","pos":[4.0,-14.5,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_22_01":{"name":"house_22_01","title":"GardenersShed","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"potted_plant","pos":[9.6,-15.1,0.01],"turn":90},{"piece":"potted_plant","pos":[9.6,-8.9,0.01],"turn":90},{"piece":"baskets","pos":[3.3,-17.4,0.01],"turn":0},{"piece":"vase","pos":[6.6,-17.5,0.01],"turn":0},{"piece":"tree","pos":[3.7,-4.3,12.06],"turn":180},{"piece":"potted_plant","pos":[1.8,-14.1,12.06],"turn":180},{"piece":"potted_plant","pos":[6.0,-14.1,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_22_23":{"name":"house_22_23","title":"WeighHouse","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_pierced","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"banner","pos":[16.5,-12.0,9.7],"turn":90},{"piece":"banner","pos":[-0.5,-4.0,9.7],"turn":-90},{"piece":"crate","pos":[5.3,2.25,0.01],"turn":180},{"piece":"barrel","pos":[2.1,2.05,0.01],"turn":180},{"piece":"baskets","pos":[11.3,-17.4,0.01],"turn":0},{"piece":"vase","pos":[14.6,-17.5,0.01],"turn":0},{"piece":"stack_crates","pos":[4.0,-2.7,12.06],"turn":0},{"piece":"barrel","pos":[13.45,-2.2,12.06],"turn":0},{"piece":"barrel","pos":[10.55,-2.2,12.06],"turn":0},{"piece":"sacks","pos":[2.9,-12.0,12.06],"turn":90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_25_04":{"name":"house_25_04","title":"Carpenter","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[4.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_door","pos":[12.0,-8.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-8.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[8.6,-8.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-8.5,8.6],"turn":0},{"piece":"crate","pos":[18.25,-5.3,0.01],"turn":90},{"piece":"barrel","pos":[18.05,-2.1,0.01],"turn":90},{"piece":"stack_crates","pos":[4.0,-2.7,12.06],"turn":0},{"piece":"barrel","pos":[13.8,-5.45,12.06],"turn":-90},{"piece":"barrel","pos":[13.8,-2.55,12.06],"turn":-90},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_25_14":{"name":"house_25_14","title":"Arcade","size":[48.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[36.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[36.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[44.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[44.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[36.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[44.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[48.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[4.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[20.0,-8.0,0.0],"turn":0},{"piece":"wall2_door","pos":[28.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[36.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[44.0,-8.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[28.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[48.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[40.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[48.0,-8.0,0.0],"turn":0.0},{"piece":"awning","pos":[4.0,0.5,6.0],"turn":180},{"piece":"awning","pos":[20.0,0.5,6.0],"turn":180},{"piece":"awning","pos":[36.0,0.5,6.0],"turn":180},{"piece":"parapet_pierced","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[36.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[44.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[48.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[4.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[12.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[20.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[28.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[36.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[44.0,-8.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[48.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[48.0,-8.0,12.0],"turn":0.0},{"piece":"sign_cloth","pos":[31.0,-8.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[24.6,-8.5,8.6],"turn":0},{"piece":"bougainvillea","pos":[12.0,-8.5,15.0],"turn":0},{"piece":"baskets","pos":[49.4,-4.7,0.01],"turn":90},{"piece":"vase","pos":[49.5,-1.4,0.01],"turn":90},{"piece":"vase","pos":[-1.5,-1.6,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-3.5,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-5.7,0.01],"turn":-90},{"piece":"stack_crates","pos":[4.0,-5.3,12.06],"turn":180},{"piece":"rack_plum","pos":[12.0,-1.5,12.06],"turn":0},{"piece":"pot_tall","pos":[29.9,-2.1,12.06],"turn":0},{"piece":"pot_round","pos":[27.4,-2.1,12.06],"turn":0},{"piece":"vase","pos":[25.4,-1.7,12.06],"turn":0},{"piece":"barrel","pos":[45.45,-2.2,12.06],"turn":0},{"piece":"barrel","pos":[42.55,-2.2,12.06],"turn":0},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_25_29":{"name":"house_25_29","title":"DyersHouse","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[16.0,-4.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_door","pos":[4.0,-8.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"door2_teal","pos":[4.0,-8.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[16.0,-4.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[4.0,-8.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-8.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"lantern","pos":[12.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[16.0,-4.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[4.0,-8.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[12.0,-8.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,-8.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[16.0,-8.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"lantern_wall","pos":[0.6,-8.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[7.4,-8.5,8.6],"turn":0},{"piece":"banner","pos":[12.0,-8.5,9.7],"turn":0},{"piece":"divan","pos":[12.0,1.95,0.01],"turn":180},{"piece":"bolts","pos":[4.0,-4.0,24.06],"turn":90},{"piece":"rack_saffron","pos":[12.0,-6.5,24.06],"turn":180},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_25_34":{"name":"house_25_34","title":"WoolStore","size":[16.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-8.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-8.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"baskets","pos":[4.7,1.4,0.01],"turn":180},{"piece":"vase","pos":[1.4,1.5,0.01],"turn":180},{"piece":"rug","pos":[4.0,-4.0,12.06],"turn":0},{"piece":"baskets","pos":[4.0,-3.6,12.13],"turn":0},{"piece":"baskets","pos":[11.4,-6.5,12.06],"turn":180},{"piece":"vase","pos":[14.6,-6.3,12.06],"turn":180},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_26_08":{"name":"house_26_08","title":"Farrier","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[240,206,190]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[240,206,190]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"barrel","pos":[5.5,2.05,0.01],"turn":180},{"piece":"barrel","pos":[2.7,2.05,0.01],"turn":180},{"piece":"crate","pos":[-2.25,-10.7,0.01],"turn":-90},{"piece":"barrel","pos":[-2.05,-13.9,0.01],"turn":-90},{"piece":"stack_crates","pos":[4.0,-2.7,12.06],"turn":0},{"piece":"barrel","pos":[5.8,-13.45,12.06],"turn":-90},{"piece":"barrel","pos":[5.8,-10.55,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_26_13":{"name":"house_26_13","title":"Grocer","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"awning","pos":[4.0,0.5,6.0],"turn":180},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"sign_bread","pos":[8.5,-9.0,9.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"baskets","pos":[-1.4,-11.3,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-14.6,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-1.6,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-3.5,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-5.7,0.01],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,12.06],"turn":0},{"piece":"baskets","pos":[4.0,-3.6,12.13],"turn":0},{"piece":"baskets","pos":[1.5,-11.4,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_28_06":{"name":"house_28_06","title":"CustomsHouse","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[12.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,-8.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"wall2_upper_window","pos":[4.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[16.0,-4.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[16.0,-12.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_upper_window","pos":[4.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"lantern","pos":[4.0,-4.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[4.0,-0.0,24.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[12.0,-0.0,24.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[16.0,-4.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[16.0,-12.0,24.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[4.0,-16.0,24.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[12.0,-16.0,24.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_crenel","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[16.0,-16.0,24.0],"turn":0.0,"tint":[236,222,238]},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"banner","pos":[4.0,0.5,9.7],"turn":180},{"piece":"banner","pos":[4.0,-16.5,9.7],"turn":0},{"piece":"banner","pos":[16.5,-4.0,21.7],"turn":90},{"piece":"crate","pos":[5.6,-2.4,24.06],"turn":0},{"piece":"barrel","pos":[2.3,-2.2,24.06],"turn":0},{"piece":"barrel","pos":[13.45,-2.2,24.06],"turn":0},{"piece":"barrel","pos":[10.55,-2.2,24.06],"turn":0},{"piece":"stack_crates","pos":[12.0,-13.3,24.06],"turn":180},{"piece":"counter","pos":[4.0,-1.6,0.01],"turn":0}]},"house_28_28":{"name":"house_28_28","title":"WeaversWorkshop","size":[24.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[24.0,-4.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[24.0,-12.0,0.0],"turn":90,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_shutter","pos":[20.0,-16.0,0.0],"turn":0,"tint":[255,228,232]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,228,232]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[255,228,232]},{"piece":"awning","pos":[20.0,-16.5,6.0],"turn":0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[24.0,-4.0,12.0],"turn":90,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[20.0,-16.0,12.0],"turn":0,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,228,232]},{"piece":"sign_cloth","pos":[-0.5,-15.0,9.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"baskets","pos":[3.3,-17.4,0.01],"turn":0},{"piece":"vase","pos":[6.6,-17.5,0.01],"turn":0},{"piece":"pot_tall","pos":[5.9,-2.1,12.06],"turn":0},{"piece":"pot_round","pos":[3.4,-2.1,12.06],"turn":0},{"piece":"vase","pos":[1.4,-1.7,12.06],"turn":0},{"piece":"rack_saffron","pos":[20.0,-1.5,12.06],"turn":0},{"piece":"loom","pos":[1.9,-12.0,12.06],"turn":90},{"piece":"baskets","pos":[11.4,-14.5,12.06],"turn":180},{"piece":"vase","pos":[14.6,-14.3,12.06],"turn":180},{"piece":"loom","pos":[4.0,-4.0,0.01],"turn":90},{"piece":"baskets","pos":[2.5,-1.5,0.01],"turn":0}]},"house_29_03":{"name":"house_29_03","title":"FodderBarn","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"crate","pos":[5.3,2.25,0.01],"turn":180},{"piece":"barrel","pos":[2.1,2.05,0.01],"turn":180},{"piece":"stack_crates","pos":[2.7,-4.0,12.06],"turn":90},{"piece":"barrel","pos":[13.45,-2.2,12.06],"turn":0},{"piece":"barrel","pos":[10.55,-2.2,12.06],"turn":0},{"piece":"sacks","pos":[4.0,-13.1,12.06],"turn":180},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":70},{"piece":"barrel","pos":[5.8,-2.1,0.01],"turn":0}]},"house_29_32":{"name":"house_29_32","title":"CardersHouse","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[16.0,-4.0,0.0],"turn":90},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"baskets","pos":[17.4,-4.7,0.01],"turn":90},{"piece":"vase","pos":[17.5,-1.4,0.01],"turn":90},{"piece":"rack_saffron","pos":[14.5,-4.0,12.06],"turn":-90},{"piece":"baskets","pos":[14.5,-12.6,12.06],"turn":-90},{"piece":"vase","pos":[14.3,-9.4,12.06],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_31_14":{"name":"house_31_14","title":"WaterCarriers","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"door2_wood","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"sign_drop","pos":[16.5,-9.0,9.6],"turn":90},{"piece":"lantern_wall","pos":[16.5,-15.4,8.6],"turn":90},{"piece":"barrel","pos":[5.5,2.05,0.01],"turn":180},{"piece":"barrel","pos":[2.7,2.05,0.01],"turn":180},{"piece":"pot_tall","pos":[17.9,-5.6,0.01],"turn":90},{"piece":"pot_tall","pos":[17.9,-2.5,0.01],"turn":90},{"piece":"vat_indigo","pos":[11.65,-4.35,12.06],"turn":0},{"piece":"barrel","pos":[2.2,-10.55,12.06],"turn":90},{"piece":"barrel","pos":[2.2,-13.45,12.06],"turn":90},{"piece":"pot_tall","pos":[13.9,-13.5,12.06],"turn":-90},{"piece":"pot_tall","pos":[13.9,-10.5,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_32_30":{"name":"house_32_30","title":"MasterWeaver","size":[24.0,24.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,23.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[16.0,-4.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_door","pos":[16.0,-12.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[24.0,-20.0,0.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[4.0,-24.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[12.0,-24.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[20.0,-24.0,0.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_shutter","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_plain","pos":[0.0,-20.0,0.0],"turn":-90,"tint":[242,230,250]},{"piece":"door2_teal","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"door2_teal","pos":[16.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[0.0,-24.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2","pos":[24.0,-24.0,0.0],"turn":0.0,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-0.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[20.0,-16.0,12.0],"turn":180,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[16.0,-4.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[16.0,-12.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[24.0,-20.0,12.0],"turn":90,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[4.0,-24.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[12.0,-24.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[20.0,-24.0,12.0],"turn":0,"tint":[242,230,250]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"wall2_upper_window","pos":[0.0,-20.0,12.0],"turn":-90,"tint":[242,230,250]},{"piece":"lantern","pos":[20.0,-20.0,22.4],"turn":0.0,"shadow":false},{"piece":"lantern","pos":[4.0,-20.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[0.0,-24.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"corner2_upper","pos":[24.0,-24.0,12.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[4.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[12.0,-0.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[20.0,-16.0,24.0],"turn":180,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[16.0,-4.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[16.0,-12.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[24.0,-20.0,24.0],"turn":90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[4.0,-24.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[12.0,-24.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[20.0,-24.0,24.0],"turn":0,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_pierced","pos":[0.0,-20.0,24.0],"turn":-90,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[16.0,0.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[16.0,-16.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[24.0,-16.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[0.0,-24.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"parapet_corner","pos":[24.0,-24.0,24.0],"turn":0.0,"tint":[242,230,250]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[16.5,-8.6,8.6],"turn":90},{"piece":"bougainvillea","pos":[20.0,-15.5,27.0],"turn":180},{"piece":"loom","pos":[-1.75,-20.0,0.01],"turn":-90},{"piece":"divan","pos":[-1.95,-4.0,0.01],"turn":-90},{"piece":"bolts","pos":[4.0,-4.0,24.06],"turn":90},{"piece":"rack_plum","pos":[14.5,-4.0,24.06],"turn":-90},{"piece":"loom","pos":[1.9,-12.0,24.06],"turn":90},{"piece":"baskets","pos":[14.5,-12.6,24.06],"turn":-90},{"piece":"vase","pos":[14.3,-9.4,24.06],"turn":-90},{"piece":"rack_saffron","pos":[1.5,-20.0,24.06],"turn":90},{"piece":"loom","pos":[4.0,-4.0,0.01],"turn":90},{"piece":"baskets","pos":[2.5,-1.5,0.01],"turn":0}]},"house_33_03":{"name":"house_33_03","title":"CartersLodge","size":[24.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[24.0,-4.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_door","pos":[24.0,-12.0,0.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_door","pos":[12.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[20.0,-16.0,0.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_shutter","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[244,220,204]},{"piece":"door2_wood","pos":[24.0,-12.0,0.0],"turn":90},{"piece":"door2_wood","pos":[12.0,-16.0,0.0],"turn":0},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[24.0,0.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2","pos":[24.0,-16.0,0.0],"turn":0.0,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[4.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[20.0,-0.0,12.0],"turn":180,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[24.0,-4.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_upper_window","pos":[24.0,-12.0,12.0],"turn":90,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[4.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[12.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[20.0,-16.0,12.0],"turn":0,"tint":[244,220,204]},{"piece":"wall2_upper","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"wall2_upper_shutter","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[244,220,204]},{"piece":"lantern","pos":[20.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[24.0,0.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"corner2_upper","pos":[24.0,-16.0,12.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[20.0,-0.0,24.0],"turn":180,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[24.0,-4.0,24.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[24.0,-12.0,24.0],"turn":90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[4.0,-16.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[12.0,-16.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[20.0,-16.0,24.0],"turn":0,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[24.0,0.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"parapet_corner","pos":[24.0,-16.0,24.0],"turn":0.0,"tint":[244,220,204]},{"piece":"lantern_wall","pos":[24.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[24.5,-8.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[15.4,-16.5,8.6],"turn":0},{"piece":"banner","pos":[20.0,-16.5,9.7],"turn":0},{"piece":"banner","pos":[4.0,-16.5,21.7],"turn":0},{"piece":"divan","pos":[-1.95,-12.0,0.01],"turn":-90},{"piece":"barrel","pos":[2.5,-18.05,0.01],"turn":0},{"piece":"barrel","pos":[5.3,-18.05,0.01],"turn":0},{"piece":"rack_plum","pos":[4.0,-1.5,24.06],"turn":0},{"piece":"baskets","pos":[3.4,-14.5,24.06],"turn":180},{"piece":"vase","pos":[6.6,-14.3,24.06],"turn":180},{"piece":"rack_saffron","pos":[12.0,-14.5,24.06],"turn":180},{"piece":"pot_tall","pos":[21.9,-13.9,24.06],"turn":-90},{"piece":"pot_round","pos":[21.9,-11.4,24.06],"turn":-90},{"piece":"vase","pos":[22.3,-9.4,24.06],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_33_09":{"name":"house_33_09","title":"Stable","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[12.0,-16.0,0.0],"turn":0,"tint":[250,228,190]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,228,190]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,228,190]},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-15.4,8.6],"turn":-90},{"piece":"barrel","pos":[18.05,-5.5,0.01],"turn":90},{"piece":"barrel","pos":[18.05,-2.7,0.01],"turn":90},{"piece":"pot_tall","pos":[5.9,-2.1,12.06],"turn":0},{"piece":"pot_round","pos":[3.4,-2.1,12.06],"turn":0},{"piece":"vase","pos":[1.4,-1.7,12.06],"turn":0},{"piece":"barrel","pos":[13.8,-5.45,12.06],"turn":-90},{"piece":"barrel","pos":[13.8,-2.55,12.06],"turn":-90},{"piece":"pot_tall","pos":[2.1,-10.1,12.06],"turn":90},{"piece":"pot_round","pos":[2.1,-12.6,12.06],"turn":90},{"piece":"vase","pos":[1.7,-14.6,12.06],"turn":90},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":70},{"piece":"barrel","pos":[5.8,-2.1,0.01],"turn":0}]},"house_34_35":{"name":"house_34_35","title":"SpinnersCottage","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_shutter","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[8.0,-12.0,0.0],"turn":90,"tint":[255,220,216]},{"piece":"wall2_shutter","pos":[4.0,-16.0,0.0],"turn":0,"tint":[255,220,216]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,220,216]},{"piece":"door2_wood","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-4.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[8.0,-12.0,12.0],"turn":90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"parapet_corner","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[255,220,216]},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-15.4,8.6],"turn":-90},{"piece":"baskets","pos":[4.7,1.4,0.01],"turn":180},{"piece":"vase","pos":[1.4,1.5,0.01],"turn":180},{"piece":"potted_plant","pos":[-1.6,-8.9,0.01],"turn":-90},{"piece":"potted_plant","pos":[-1.6,-15.1,0.01],"turn":-90},{"piece":"bolts","pos":[4.0,-4.0,12.06],"turn":0},{"piece":"rack_plum","pos":[6.5,-12.0,12.06],"turn":-90},{"piece":"rug","pos":[4.0,-4.0,0.01],"turn":0.0},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_35_16":{"name":"house_35_16","title":"Shrine","size":[8.0,8.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"wall2_door","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[4.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"door2_teal","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0},{"piece":"parapet_crenel","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_crenel","pos":[8.0,-4.0,12.0],"turn":90},{"piece":"parapet_crenel","pos":[4.0,-8.0,12.0],"turn":0},{"piece":"parapet_crenel","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,-8.0,12.0],"turn":0.0},{"piece":"lantern_wall","pos":[7.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[0.6,0.5,8.6],"turn":180},{"piece":"banner","pos":[8.5,-4.0,9.7],"turn":90},{"piece":"potted_plant","pos":[7.1,1.6,0.01],"turn":180},{"piece":"potted_plant","pos":[0.9,1.6,0.01],"turn":180},{"piece":"potted_plant","pos":[6.2,-1.9,12.06],"turn":0},{"piece":"potted_plant","pos":[2.0,-1.9,12.06],"turn":0}]},"house_36_07":{"name":"house_36_07","title":"Gatehouse","size":[8.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[8.0,-4.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_door","pos":[8.0,-12.0,0.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[250,242,218]},{"piece":"door2_wood","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,0.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2","pos":[8.0,-16.0,0.0],"turn":0.0,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-0.0,12.0],"turn":180,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[8.0,-4.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper_window","pos":[8.0,-12.0,12.0],"turn":90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[4.0,-16.0,12.0],"turn":0,"tint":[250,242,218]},{"piece":"wall2_upper_shutter","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[250,242,218]},{"piece":"lantern","pos":[4.0,-12.0,22.4],"turn":0.0,"shadow":false},{"piece":"corner2_upper","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[8.0,0.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"corner2_upper","pos":[8.0,-16.0,12.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-0.0,24.0],"turn":180,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[8.0,-4.0,24.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[8.0,-12.0,24.0],"turn":90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[4.0,-16.0,24.0],"turn":0,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-4.0,24.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_crenel","pos":[0.0,-12.0,24.0],"turn":-90,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,0.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[8.0,0.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[0.0,-16.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"parapet_corner","pos":[8.0,-16.0,24.0],"turn":0.0,"tint":[250,242,218]},{"piece":"lantern_wall","pos":[8.5,-15.4,8.6],"turn":90},{"piece":"lantern_wall","pos":[8.5,-8.6,8.6],"turn":90},{"piece":"banner","pos":[8.5,-4.0,9.7],"turn":90},{"piece":"banner","pos":[-0.5,-4.0,9.7],"turn":-90},{"piece":"banner","pos":[-0.5,-12.0,21.7],"turn":-90},{"piece":"crate","pos":[5.6,-5.6,24.06],"turn":-90},{"piece":"barrel","pos":[5.8,-2.3,24.06],"turn":-90},{"piece":"barrel","pos":[2.2,-10.55,24.06],"turn":90},{"piece":"barrel","pos":[2.2,-13.45,24.06],"turn":90},{"piece":"stack_crates","pos":[4.0,-4.0,0.01],"turn":10},{"piece":"divan","pos":[4.0,-1.9,0.01],"turn":0}]},"house_36_23":{"name":"house_36_23","title":"WashHouse","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[16.0,-12.0,0.0],"turn":90,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[4.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_shutter","pos":[12.0,-16.0,0.0],"turn":0,"tint":[236,222,238]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"wall2_door","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[236,222,238]},{"piece":"door2_teal","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"corner2","pos":[16.0,-16.0,0.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[4.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[12.0,-16.0,12.0],"turn":0,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"parapet_corner","pos":[16.0,-16.0,12.0],"turn":0.0,"tint":[236,222,238]},{"piece":"lantern_wall","pos":[-0.5,-8.6,8.6],"turn":-90},{"piece":"lantern_wall","pos":[-0.5,-15.4,8.6],"turn":-90},{"piece":"baskets","pos":[-1.4,-3.3,0.01],"turn":-90},{"piece":"vase","pos":[-1.5,-6.6,0.01],"turn":-90},{"piece":"vase","pos":[14.4,1.5,0.01],"turn":180},{"piece":"vase","pos":[12.5,1.5,0.01],"turn":180},{"piece":"vase","pos":[10.3,1.5,0.01],"turn":180},{"piece":"rack_saffron","pos":[4.0,-1.5,12.06],"turn":0},{"piece":"baskets","pos":[3.4,-14.5,12.06],"turn":180},{"piece":"vase","pos":[6.6,-14.3,12.06],"turn":180},{"piece":"rack_red","pos":[14.5,-12.0,12.06],"turn":-90},{"piece":"stack_crates","pos":[4.3,-4.2,0.01],"turn":20},{"piece":"barrel","pos":[2.0,-2.1,0.01],"turn":0}]},"house_37_31":{"name":"house_37_31","title":"WeaversShed","size":[16.0,16.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"floor","pos":[12.0,-12.0,11.0],"turn":0.0},{"piece":"wall2_plain","pos":[4.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_door","pos":[12.0,-0.0,0.0],"turn":180,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[16.0,-4.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[16.0,-12.0,0.0],"turn":90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90,"tint":[255,238,208]},{"piece":"door2_wood","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[16.0,-4.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[16.0,-12.0,12.0],"turn":90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0,"tint":[255,238,208]},{"piece":"lantern_wall","pos":[15.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[8.6,0.5,8.6],"turn":180},{"piece":"loom","pos":[-1.75,-12.0,0.01],"turn":-90},{"piece":"bolts","pos":[12.0,-4.0,12.06],"turn":0},{"piece":"rack_saffron","pos":[1.5,-12.0,12.06],"turn":90},{"piece":"loom","pos":[14.1,-12.0,12.06],"turn":-90},{"piece":"loom","pos":[4.0,-4.0,0.01],"turn":90},{"piece":"baskets","pos":[2.5,-1.5,0.01],"turn":0}]},"lobby":{"name":"lobby","title":"Lobby","size":[120.0,80.0],"placements":[{"piece":"paving_a","pos":[4.0,-4.0,-0.49],"turn":0},{"piece":"paving_c","pos":[12.0,-4.0,-0.49],"turn":90},{"piece":"paving_b","pos":[20.0,-4.0,-0.49],"turn":180},{"piece":"paving_a","pos":[28.0,-4.0,-0.49],"turn":270},{"piece":"paving_c","pos":[36.0,-4.0,-0.49],"turn":90},{"piece":"paving_b","pos":[44.0,-4.0,-0.49],"turn":180},{"piece":"paving_a","pos":[52.0,-4.0,-0.49],"turn":270},{"piece":"paving_c","pos":[60.0,-4.0,-0.49],"turn":90},{"piece":"paving_b","pos":[68.0,-4.0,-0.49],"turn":180},{"piece":"paving_a","pos":[76.0,-4.0,-0.49],"turn":270},{"piece":"paving_c","pos":[84.0,-4.0,-0.49],"turn":0},{"piece":"paving_b","pos":[92.0,-4.0,-0.49],"turn":180},{"piece":"paving_a","pos":[100.0,-4.0,-0.49],"turn":270},{"piece":"paving_c","pos":[108.0,-4.0,-0.49],"turn":0},{"piece":"paving_b","pos":[116.0,-4.0,-0.49],"turn":180},{"piece":"paving_c","pos":[4.0,-12.0,-0.49],"turn":270},{"piece":"paving_b","pos":[12.0,-12.0,-0.49],"turn":0},{"piece":"paving_a","pos":[20.0,-12.0,-0.49],"turn":90},{"piece":"paving_c","pos":[28.0,-12.0,-0.49],"turn":270},{"piece":"paving_b","pos":[36.0,-12.0,-0.49],"turn":0},{"piece":"paving_a","pos":[44.0,-12.0,-0.49],"turn":90},{"piece":"paving_c","pos":[52.0,-12.0,-0.49],"turn":270},{"piece":"paving_b","pos":[60.0,-12.0,-0.49],"turn":0},{"piece":"paving_a","pos":[68.0,-12.0,-0.49],"turn":90},{"piece":"paving_c","pos":[76.0,-12.0,-0.49],"turn":180},{"piece":"paving_b","pos":[84.0,-12.0,-0.49],"turn":0},{"piece":"paving_a","pos":[92.0,-12.0,-0.49],"turn":90},{"piece":"paving_c","pos":[100.0,-12.0,-0.49],"turn":180},{"piece":"paving_b","pos":[108.0,-12.0,-0.49],"turn":0},{"piece":"paving_a","pos":[116.0,-12.0,-0.49],"turn":90},{"piece":"paving_b","pos":[4.0,-20.0,-0.49],"turn":180},{"piece":"paving_a","pos":[12.0,-20.0,-0.49],"turn":270},{"piece":"paving_c","pos":[20.0,-20.0,-0.49],"turn":90},{"piece":"paving_b","pos":[28.0,-20.0,-0.49],"turn":180},{"piece":"paving_a","pos":[36.0,-20.0,-0.49],"turn":270},{"piece":"paving_c","pos":[44.0,-20.0,-0.49],"turn":90},{"piece":"paving_b","pos":[52.0,-20.0,-0.49],"turn":180},{"piece":"paving_a","pos":[60.0,-20.0,-0.49],"turn":270},{"piece":"paving_c","pos":[68.0,-20.0,-0.49],"turn":0},{"piece":"paving_b","pos":[76.0,-20.0,-0.49],"turn":180},{"piece":"paving_a","pos":[84.0,-20.0,-0.49],"turn":270},{"piece":"paving_c","pos":[92.0,-20.0,-0.49],"turn":0},{"piece":"paving_b","pos":[100.0,-20.0,-0.49],"turn":180},{"piece":"paving_a","pos":[108.0,-20.0,-0.49],"turn":270},{"piece":"paving_c","pos":[116.0,-20.0,-0.49],"turn":0},{"piece":"paving_a","pos":[4.0,-28.0,-0.49],"turn":90},{"piece":"paving_c","pos":[12.0,-28.0,-0.49],"turn":270},{"piece":"paving_b","pos":[20.0,-28.0,-0.49],"turn":0},{"piece":"paving_a","pos":[28.0,-28.0,-0.49],"turn":90},{"piece":"paving_c","pos":[36.0,-28.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[44.0,-28.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[52.0,-28.0,-0.49],"turn":90},{"piece":"paving_bricks","pos":[60.0,-28.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[68.0,-28.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[76.0,-28.0,-0.49],"turn":90},{"piece":"paving_c","pos":[84.0,-28.0,-0.49],"turn":180},{"piece":"paving_b","pos":[92.0,-28.0,-0.49],"turn":0},{"piece":"paving_a","pos":[100.0,-28.0,-0.49],"turn":90},{"piece":"paving_c","pos":[108.0,-28.0,-0.49],"turn":180},{"piece":"paving_b","pos":[116.0,-28.0,-0.49],"turn":270},{"piece":"paving_c","pos":[4.0,-36.0,-0.49],"turn":90},{"piece":"paving_b","pos":[12.0,-36.0,-0.49],"turn":180},{"piece":"paving_a","pos":[20.0,-36.0,-0.49],"turn":270},{"piece":"paving_c","pos":[28.0,-36.0,-0.49],"turn":90},{"piece":"paving_b","pos":[36.0,-36.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[44.0,-36.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[52.0,-36.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[60.0,-36.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[68.0,-36.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[76.0,-36.0,-0.49],"turn":0},{"piece":"paving_b","pos":[84.0,-36.0,-0.49],"turn":180},{"piece":"paving_a","pos":[92.0,-36.0,-0.49],"turn":270},{"piece":"paving_c","pos":[100.0,-36.0,-0.49],"turn":0},{"piece":"paving_b","pos":[108.0,-36.0,-0.49],"turn":90},{"piece":"paving_a","pos":[116.0,-36.0,-0.49],"turn":270},{"piece":"paving_b","pos":[4.0,-44.0,-0.49],"turn":0},{"piece":"paving_a","pos":[12.0,-44.0,-0.49],"turn":90},{"piece":"paving_c","pos":[20.0,-44.0,-0.49],"turn":270},{"piece":"paving_b","pos":[28.0,-44.0,-0.49],"turn":0},{"piece":"paving_a","pos":[36.0,-44.0,-0.49],"turn":90},{"piece":"paving_bricks","pos":[44.0,-44.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[52.0,-44.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[60.0,-44.0,-0.49],"turn":90},{"piece":"paving_bricks","pos":[68.0,-44.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[76.0,-44.0,-0.49],"turn":0},{"piece":"paving_a","pos":[84.0,-44.0,-0.49],"turn":90},{"piece":"paving_c","pos":[92.0,-44.0,-0.49],"turn":180},{"piece":"paving_b","pos":[100.0,-44.0,-0.49],"turn":270},{"piece":"paving_a","pos":[108.0,-44.0,-0.49],"turn":90},{"piece":"paving_c","pos":[116.0,-44.0,-0.49],"turn":180},{"piece":"paving_a","pos":[4.0,-52.0,-0.49],"turn":270},{"piece":"paving_c","pos":[12.0,-52.0,-0.49],"turn":90},{"piece":"paving_b","pos":[20.0,-52.0,-0.49],"turn":180},{"piece":"paving_a","pos":[28.0,-52.0,-0.49],"turn":270},{"piece":"paving_c","pos":[36.0,-52.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[44.0,-52.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[52.0,-52.0,-0.49],"turn":270},{"piece":"paving_bricks","pos":[60.0,-52.0,-0.49],"turn":0},{"piece":"paving_bricks","pos":[68.0,-52.0,-0.49],"turn":180},{"piece":"paving_bricks","pos":[76.0,-52.0,-0.49],"turn":270},{"piece":"paving_c","pos":[84.0,-52.0,-0.49],"turn":0},{"piece":"paving_b","pos":[92.0,-52.0,-0.49],"turn":90},{"piece":"paving_a","pos":[100.0,-52.0,-0.49],"turn":270},{"piece":"paving_c","pos":[108.0,-52.0,-0.49],"turn":0},{"piece":"paving_b","pos":[116.0,-52.0,-0.49],"turn":90},{"piece":"paving_c","pos":[4.0,-60.0,-0.49],"turn":270},{"piece":"paving_b","pos":[12.0,-60.0,-0.49],"turn":0},{"piece":"paving_a","pos":[20.0,-60.0,-0.49],"turn":90},{"piece":"paving_c","pos":[28.0,-60.0,-0.49],"turn":180},{"piece":"paving_b","pos":[36.0,-60.0,-0.49],"turn":0},{"piece":"paving_a","pos":[44.0,-60.0,-0.49],"turn":90},{"piece":"paving_c","pos":[52.0,-60.0,-0.49],"turn":180},{"piece":"paving_b","pos":[60.0,-60.0,-0.49],"turn":0},{"piece":"paving_a","pos":[68.0,-60.0,-0.49],"turn":90},{"piece":"paving_c","pos":[76.0,-60.0,-0.49],"turn":180},{"piece":"paving_b","pos":[84.0,-60.0,-0.49],"turn":270},{"piece":"paving_a","pos":[92.0,-60.0,-0.49],"turn":90},{"piece":"paving_c","pos":[100.0,-60.0,-0.49],"turn":180},{"piece":"paving_b","pos":[108.0,-60.0,-0.49],"turn":270},{"piece":"paving_a","pos":[116.0,-60.0,-0.49],"turn":90},{"piece":"paving_b","pos":[4.0,-68.0,-0.49],"turn":180},{"piece":"paving_a","pos":[12.0,-68.0,-0.49],"turn":270},{"piece":"paving_c","pos":[20.0,-68.0,-0.49],"turn":0},{"piece":"paving_b","pos":[28.0,-68.0,-0.49],"turn":180},{"piece":"paving_a","pos":[36.0,-68.0,-0.49],"turn":270},{"piece":"paving_c","pos":[44.0,-68.0,-0.49],"turn":0},{"piece":"paving_b","pos":[52.0,-68.0,-0.49],"turn":180},{"piece":"paving_a","pos":[60.0,-68.0,-0.49],"turn":270},{"piece":"paving_c","pos":[68.0,-68.0,-0.49],"turn":0},{"piece":"paving_b","pos":[76.0,-68.0,-0.49],"turn":90},{"piece":"paving_a","pos":[84.0,-68.0,-0.49],"turn":270},{"piece":"paving_c","pos":[92.0,-68.0,-0.49],"turn":0},{"piece":"paving_b","pos":[100.0,-68.0,-0.49],"turn":90},{"piece":"paving_a","pos":[108.0,-68.0,-0.49],"turn":270},{"piece":"paving_c","pos":[116.0,-68.0,-0.49],"turn":0},{"piece":"paving_a","pos":[4.0,-76.0,-0.49],"turn":90},{"piece":"paving_c","pos":[12.0,-76.0,-0.49],"turn":180},{"piece":"paving_b","pos":[20.0,-76.0,-0.49],"turn":0},{"piece":"paving_a","pos":[28.0,-76.0,-0.49],"turn":90},{"piece":"paving_c","pos":[36.0,-76.0,-0.49],"turn":180},{"piece":"paving_b","pos":[44.0,-76.0,-0.49],"turn":0},{"piece":"paving_a","pos":[52.0,-76.0,-0.49],"turn":90},{"piece":"paving_c","pos":[60.0,-76.0,-0.49],"turn":180},{"piece":"paving_b","pos":[68.0,-76.0,-0.49],"turn":270},{"piece":"paving_a","pos":[76.0,-76.0,-0.49],"turn":90},{"piece":"paving_c","pos":[84.0,-76.0,-0.49],"turn":180},{"piece":"paving_b","pos":[92.0,-76.0,-0.49],"turn":270},{"piece":"paving_a","pos":[100.0,-76.0,-0.49],"turn":90},{"piece":"paving_c","pos":[108.0,-76.0,-0.49],"turn":180},{"piece":"paving_b","pos":[116.0,-76.0,-0.49],"turn":270},{"piece":"paving_b","pos":[52.0,28.0,-0.49],"turn":180},{"piece":"paving_a","pos":[60.0,28.0,-0.49],"turn":270},{"piece":"paving_c","pos":[68.0,28.0,-0.49],"turn":90},{"piece":"paving_a","pos":[52.0,20.0,-0.49],"turn":90},{"piece":"paving_c","pos":[60.0,20.0,-0.49],"turn":270},{"piece":"paving_b","pos":[68.0,20.0,-0.49],"turn":0},{"piece":"paving_c","pos":[52.0,12.0,-0.49],"turn":90},{"piece":"paving_b","pos":[60.0,12.0,-0.49],"turn":180},{"piece":"paving_a","pos":[68.0,12.0,-0.49],"turn":270},{"piece":"paving_b","pos":[52.0,4.0,-0.49],"turn":0},{"piece":"paving_a","pos":[60.0,4.0,-0.49],"turn":90},{"piece":"paving_c","pos":[68.0,4.0,-0.49],"turn":270},{"piece":"parapet_crenel","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[4.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[12.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[20.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[28.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[36.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[36.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[44.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[44.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[52.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[60.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[68.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[76.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[76.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[84.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[84.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[92.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[92.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[100.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[100.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[108.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[108.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[116.0,-0.0,0.0],"turn":180},{"piece":"parapet_crenel","pos":[116.0,-80.0,0.0],"turn":0},{"piece":"parapet_crenel","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"parapet_crenel","pos":[120.0,-4.0,0.0],"turn":90},{"piece":"parapet_crenel","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"parapet_crenel","pos":[120.0,-12.0,0.0],"turn":90},{"piece":"parapet_crenel","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"parapet_crenel","pos":[120.0,-20.0,0.0],"turn":90},{"piece":"parapet_crenel","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"parapet_crenel","pos":[0.0,-52.0,0.0],"turn":-90},{"piece":"parapet_crenel","pos":[0.0,-60.0,0.0],"turn":-90},{"piece":"parapet_crenel","pos":[0.0,-68.0,0.0],"turn":-90},{"piece":"parapet_crenel","pos":[120.0,-68.0,0.0],"turn":90},{"piece":"parapet_crenel","pos":[0.0,-76.0,0.0],"turn":-90},{"piece":"parapet_crenel","pos":[120.0,-76.0,0.0],"turn":90},{"piece":"parapet_corner","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"parapet_corner","pos":[120.0,0.0,0.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-80.0,0.0],"turn":0.0},{"piece":"parapet_corner","pos":[120.0,-80.0,0.0],"turn":0.0},{"piece":"pillar","pos":[48.0,0,0.0],"turn":0.0},{"piece":"lantern_wall","pos":[48.0,-1.4,8.6],"turn":180},{"piece":"pillar","pos":[72.0,0,0.0],"turn":0.0},{"piece":"lantern_wall","pos":[72.0,-1.4,8.6],"turn":180},{"piece":"pillar","pos":[120.0,-24.0,0.0],"turn":0.0},{"piece":"pillar","pos":[120.0,-64.0,0.0],"turn":0.0},{"piece":"pergola","pos":[20.0,-12.0,0.01],"turn":0.0},{"piece":"rug","pos":[20.0,-12.0,0.01],"turn":90},{"piece":"lantern","pos":[20.0,-8.8,8.3],"turn":0},{"piece":"pergola","pos":[36.0,-12.0,0.01],"turn":0.0},{"piece":"rug","pos":[36.0,-12.0,0.01],"turn":90},{"piece":"lantern","pos":[36.0,-8.8,8.3],"turn":0},{"piece":"pergola","pos":[52.0,-12.0,0.01],"turn":0.0},{"piece":"rug","pos":[52.0,-12.0,0.01],"turn":90},{"piece":"lantern","pos":[52.0,-8.8,8.3],"turn":0},{"piece":"pergola","pos":[68.0,-12.0,0.01],"turn":0.0},{"piece":"rug","pos":[68.0,-12.0,0.01],"turn":90},{"piece":"lantern","pos":[68.0,-8.8,8.3],"turn":0},{"piece":"pergola","pos":[92.0,-12.0,0.01],"turn":0.0},{"piece":"rug","pos":[92.0,-12.0,0.01],"turn":90},{"piece":"lantern","pos":[92.0,-8.8,8.3],"turn":0},{"piece":"banner","pos":[28.0,-8.4,9.0],"turn":0},{"piece":"pillar","pos":[28.0,-8.1,0],"turn":0},{"piece":"banner","pos":[60.0,-8.4,9.0],"turn":0},{"piece":"pillar","pos":[60.0,-8.1,0],"turn":0},{"piece":"stack_crates","pos":[101.0,-12.0,0.01],"turn":90},{"piece":"barrel","pos":[106.5,-10.5,0.01],"turn":0},{"piece":"banner","pos":[92.0,-8.4,9.0],"turn":0},{"piece":"pillar","pos":[87.9,-8.1,0],"turn":0},{"piece":"well","pos":[60.0,-40.0,0.01],"turn":0},{"piece":"cart","pos":[45.0,-28.0,0.01],"turn":20},{"piece":"sacks","pos":[76.0,-28.0,0.01],"turn":-15},{"piece":"barrel","pos":[78.2,-34.0,0.01],"turn":0},{"piece":"barrel","pos":[75.4,-33.4,0.01],"turn":0},{"piece":"crate","pos":[43.0,-52.0,0.01],"turn":12},{"piece":"crate","pos":[46.3,-50.8,0.01],"turn":-8},{"piece":"pot_tall","pos":[77.6,-52.0,0.01],"turn":0},{"piece":"pot_round","pos":[74.6,-53.2,0.01],"turn":0},{"piece":"counter","pos":[109.0,-36.0,0.01],"turn":90},{"piece":"counter","pos":[109.0,-44.0,0.01],"turn":90},{"piece":"counter","pos":[109.0,-52.0,0.01],"turn":90},{"piece":"awning","pos":[105.5,-44.0,9.2],"turn":90},{"piece":"stack_crates","pos":[108.0,-26.5,0.01],"turn":0},{"piece":"crate","pos":[108.0,-61.0,0.01],"turn":30},{"piece":"wall2_plain","pos":[0.0,-36.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-44.0,0.0],"turn":-90},{"piece":"corner2","pos":[0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0,-48.0,0.0],"turn":0.0},{"piece":"lantern_wall","pos":[1.4,-32.6,10.2],"turn":90},{"piece":"lantern_wall","pos":[1.4,-47.4,10.2],"turn":90},{"piece":"potted_plant","pos":[2.2,-30.4,0.01],"turn":0},{"piece":"potted_plant","pos":[2.2,-49.6,0.01],"turn":0},{"piece":"pergola","pos":[12.0,-60.0,0.01],"turn":0.0},{"piece":"rug","pos":[12.0,-60.0,0.01],"turn":0.0},{"piece":"tea_table","pos":[12.0,-60.0,0.01],"turn":0.0},{"piece":"lantern","pos":[12.0,-60.0,8.3],"turn":0.0},{"piece":"pergola","pos":[28.0,-60.0,0.01],"turn":0.0},{"piece":"rug","pos":[28.0,-60.0,0.01],"turn":0.0},{"piece":"tea_table","pos":[28.0,-60.0,0.01],"turn":0.0},{"piece":"lantern","pos":[28.0,-60.0,8.3],"turn":0.0},{"piece":"divan","pos":[12.0,-69.6,0.01],"turn":180},{"piece":"divan","pos":[28.0,-69.6,0.01],"turn":180},{"piece":"divan","pos":[2.4,-60.0,0.01],"turn":90},{"piece":"pot_round","pos":[20.0,-68.0,0.01],"turn":0},{"piece":"stall","pos":[92.0,-69.0,0.01],"turn":180},{"piece":"sacks","pos":[101.5,-68.0,0.01],"turn":40},{"piece":"baskets","pos":[85.0,-69.5,0.01],"turn":-20},{"piece":"palm_bed","pos":[4.0,-4.0,0.01],"turn":0},{"piece":"palm_bed","pos":[116.0,-4.0,0.01],"turn":90},{"piece":"tree","pos":[115.5,-75.5,0.01],"turn":0},{"piece":"cypress","pos":[5.0,-75.0,0.01],"turn":0},{"piece":"cypress","pos":[60.0,-77.5,0.01],"turn":0}],"marks":[{"kind":"pad","pos":[20.0,-12.0,0.05],"mode":"duel","side":"A","size":[6.4,6.4]},{"kind":"pad","pos":[36.0,-12.0,0.05],"mode":"duel","side":"B","size":[6.4,6.4]},{"kind":"sign","pos":[28.0,-12.0,7.0],"mode":"duel"},{"kind":"pad","pos":[52.0,-12.0,0.05],"mode":"pairs","side":"A","size":[6.4,6.4]},{"kind":"pad","pos":[68.0,-12.0,0.05],"mode":"pairs","side":"B","size":[6.4,6.4]},{"kind":"sign","pos":[60.0,-12.0,7.0],"mode":"pairs"},{"kind":"pad","pos":[92.0,-12.0,0.05],"mode":"bot","side":"A","size":[6.4,6.4]},{"kind":"sign","pos":[92.0,-12.0,10.5],"mode":"bot"},{"kind":"dummy","pos":[134.0,-36.0,-0.3],"turn":90,"armor":"none"},{"kind":"dummy","pos":[154.0,-44.0,-0.3],"turn":90,"armor":"heavy"},{"kind":"dummy","pos":[176.0,-40.0,-0.3],"turn":90,"armor":"heavy","pace":22},{"kind":"board","pos":[1.75,-40.0,6.4],"turn":-90,"size":[13.0,8.4]},{"kind":"spawn","pos":[42.5,-60.0,0.0],"turn":0},{"kind":"spawn","pos":[45.5,-68.0,0.0],"turn":0},{"kind":"spawn","pos":[50.5,-60.0,0.0],"turn":0},{"kind":"spawn","pos":[53.5,-68.0,0.0],"turn":0},{"kind":"spawn","pos":[58.5,-60.0,0.0],"turn":0},{"kind":"spawn","pos":[61.5,-68.0,0.0],"turn":0},{"kind":"spawn","pos":[66.5,-60.0,0.0],"turn":0},{"kind":"spawn","pos":[69.5,-68.0,0.0],"turn":0},{"kind":"spawn","pos":[74.5,-60.0,0.0],"turn":0},{"kind":"spawn","pos":[77.5,-68.0,0.0],"turn":0}]},"potters":{"name":"potters","title":"PottersWorkshop","size":[32.0,32.0],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[12.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"wall2_door","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_door","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_shutter","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[12.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_shutter","pos":[20.0,-8.0,0.0],"turn":0},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[32.0,-4.0,0.0],"turn":90},{"piece":"wall2_window","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"wall2_window","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[32.0,-12.0,0.0],"turn":90},{"piece":"wall2_door","pos":[24.0,-12.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[8.0,-20.0,0.0],"turn":90},{"piece":"wall2_shutter","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[32.0,-20.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[24.0,-20.0,0.0],"turn":-90},{"piece":"wall2_door","pos":[4.0,-32.0,0.0],"turn":0},{"piece":"wall2_door","pos":[8.0,-28.0,0.0],"turn":90},{"piece":"wall2_door","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"wall2_window","pos":[28.0,-32.0,0.0],"turn":0},{"piece":"wall2_window","pos":[32.0,-28.0,0.0],"turn":90},{"piece":"wall2_window","pos":[24.0,-28.0,0.0],"turn":-90},{"piece":"corner2","pos":[0.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[16.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,0.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-8.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-16.0,0.0],"turn":0.0},{"piece":"corner2","pos":[0.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[8.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[24.0,-32.0,0.0],"turn":0.0},{"piece":"corner2","pos":[32.0,-32.0,0.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-28.0,11.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[12.0,-8.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[20.0,-8.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_plain","pos":[32.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[8.0,-12.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[32.0,-12.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[24.0,-12.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[8.0,-20.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[32.0,-20.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[24.0,-20.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[4.0,-32.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[8.0,-28.0,12.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-28.0,12.0],"turn":-90},{"piece":"parapet_plain","pos":[28.0,-32.0,12.0],"turn":0},{"piece":"parapet_plain","pos":[32.0,-28.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[24.0,-28.0,12.0],"turn":-90},{"piece":"parapet_corner","pos":[0.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[16.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,0.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-8.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,-16.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[0.0,-32.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[8.0,-32.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24.0,-32.0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32.0,-32.0,12.0],"turn":0.0},{"piece":"counter","pos":[20.0,-1.45,0.01],"turn":0},{"piece":"shelf","pos":[20.0,-0.5,5.4],"turn":0},{"piece":"pot_tall","pos":[30.4,-1.6,0.01],"turn":0},{"piece":"vase","pos":[28.4,-1.2,0.01],"turn":0},{"piece":"vase","pos":[14.0,-1.6,0.01],"turn":0},{"piece":"vase","pos":[12.0,-1.6,0.01],"turn":0},{"piece":"barrel","pos":[6.4,-6.3,0.01],"turn":0},{"piece":"pot_rack","pos":[1.65,-20.0,0.01],"turn":90},{"piece":"stack_crates","pos":[5.6,-20.0,0.01],"turn":90},{"piece":"barrel","pos":[1.7,-13.9,0.01],"turn":0},{"piece":"pot_rack","pos":[30.35,-20.0,0.01],"turn":-90},{"piece":"shelf","pos":[24.5,-20.0,5.2],"turn":90},{"piece":"baskets","pos":[28.6,-30.9,0.01],"turn":0},{"piece":"vase","pos":[30.8,-30.7,0.01],"turn":0},{"piece":"lantern","pos":[4.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-4.0,10.4],"turn":0.0},{"piece":"lantern","pos":[4.0,-28.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-12.0,10.4],"turn":0.0},{"piece":"lantern","pos":[28.0,-28.0,10.4],"turn":0.0},{"piece":"kiln","pos":[12.0,-12.0,0.01],"turn":0},{"piece":"pot_rack","pos":[20.0,-25.1,0.01],"turn":0},{"piece":"pot_rack","pos":[20.0,-27.0,0.01],"turn":180},{"piece":"stack_crates","pos":[20.0,-30.0,0.01],"turn":0},{"piece":"pot_round","pos":[22.3,-10.0,0.01],"turn":0},{"piece":"pot_tall","pos":[19.8,-10.0,0.01],"turn":0},{"piece":"vase","pos":[17.5,-9.6,0.01],"turn":0},{"piece":"pot_tall","pos":[10.0,-18.5,0.01],"turn":90},{"piece":"pot_tall","pos":[10.0,-21.4,0.01],"turn":90},{"piece":"baskets","pos":[22.5,-20.8,0.01],"turn":-90},{"piece":"vase","pos":[22.4,-17.6,0.01],"turn":-90},{"piece":"sign_pot","pos":[7.0,-32.5,9.6],"turn":0},{"piece":"lantern_wall","pos":[0.6,-32.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[7.4,0.5,8.6],"turn":180},{"piece":"lantern_wall","pos":[32.5,-8.6,8.6],"turn":90},{"piece":"lantern_wall","pos":[-0.5,-31.4,8.6],"turn":-90},{"piece":"lantern_wall","pos":[8.5,-8.7,8.6],"turn":90},{"piece":"lantern_wall","pos":[23.5,-31.3,8.6],"turn":-90},{"piece":"banner","pos":[32.5,-20.0,9.7],"turn":90},{"piece":"pot_rack","pos":[12.0,-1.8,12.06],"turn":0},{"piece":"pot_tall","pos":[29.9,-5.9,12.06],"turn":-90},{"piece":"pot_round","pos":[29.9,-3.4,12.06],"turn":-90},{"piece":"vase","pos":[30.3,-1.4,12.06],"turn":-90},{"piece":"pot_tall","pos":[2.1,-18.5,12.06],"turn":90},{"piece":"pot_tall","pos":[2.1,-21.5,12.06],"turn":90},{"piece":"pot_rack","pos":[30.2,-20.0,12.06],"turn":-90},{"piece":"vase","pos":[25.7,-30.3,12.06],"turn":180},{"piece":"vase","pos":[27.6,-30.3,12.06],"turn":180},{"piece":"vase","pos":[29.8,-30.3,12.06],"turn":180},{"piece":"baskets","pos":[1.5,-28.0,12.06],"turn":90}]},"streets":{"name":"streets","title":"Streets","size":[320.0,320.0],"placements":[{"piece":"palm_bed","pos":[260.0,-12.0,0.01],"turn":90},{"piece":"stack_crates","pos":[108.0,-26.05,0.01],"turn":0.0},{"piece":"stack_crates","pos":[108.0,-29.85,0.01],"turn":180},{"piece":"rack_saffron","pos":[164.0,-28.0,0.01],"turn":90},{"piece":"pot_tall","pos":[210.4,-26.6,0.01],"turn":0.0},{"piece":"pot_tall","pos":[213.5,-26.3,0.01],"turn":0.0},{"piece":"pot_round","pos":[211.8,-28.6,0.01],"turn":0.0},{"piece":"pot_round","pos":[213.9,-29.3,0.01],"turn":0.0},{"piece":"vase","pos":[209.8,-29.7,0.01],"turn":0.0},{"piece":"vase","pos":[212.4,-30.5,0.01],"turn":0.0},{"piece":"cypress","pos":[172.0,-36.0,0.01],"turn":90},{"piece":"palm_bed","pos":[212.0,-44.0,0.01],"turn":270},{"piece":"cart","pos":[108.0,-53.64,0.01],"turn":90},{"piece":"baskets","pos":[110.7,-51.6,0.01],"turn":270},{"piece":"sacks","pos":[267.1,-52.0,0.01],"turn":90.0},{"piece":"baskets","pos":[270.4,-51.7,0.01],"turn":90.0},{"piece":"ladder","pos":[41.5,-60.0,0.0],"turn":90},{"piece":"pot_tall","pos":[218.6,-61.6,0.01],"turn":90.0},{"piece":"pot_tall","pos":[218.3,-58.5,0.01],"turn":90.0},{"piece":"pot_round","pos":[220.6,-60.2,0.01],"turn":90.0},{"piece":"pot_round","pos":[221.3,-58.1,0.01],"turn":90.0},{"piece":"vase","pos":[221.7,-62.2,0.01],"turn":90.0},{"piece":"vase","pos":[222.5,-59.6,0.01],"turn":90.0},{"piece":"tea_table","pos":[132.0,-68.0,0.01],"turn":90.0},{"piece":"divan","pos":[129.5,-68.0,0.01],"turn":90.0},{"piece":"divan","pos":[134.5,-68.0,0.01],"turn":270},{"piece":"stall","pos":[179.1,-68.0,0.01],"turn":-90.0},{"piece":"baskets","pos":[183.0,-67.0,0.01],"turn":-90.0},{"piece":"ladder","pos":[281.5,-68.0,0.0],"turn":90},{"piece":"vat_indigo","pos":[60.0,-76.0,0.01],"turn":180.0},{"piece":"stack_crates","pos":[202.05,-76.0,0.01],"turn":90.0},{"piece":"stack_crates","pos":[205.85,-76.0,0.01],"turn":270},{"piece":"tree","pos":[252.0,-76.0,0.01],"turn":0},{"piece":"tree","pos":[100.0,-84.0,0.01],"turn":180},{"piece":"cypress","pos":[292.0,-84.0,0.01],"turn":180},{"piece":"tree","pos":[60.0,-92.0,0.01],"turn":180},{"piece":"palm_bed","pos":[124.0,-92.0,0.01],"turn":180},{"piece":"rack_red","pos":[180.0,-92.0,0.01],"turn":0},{"piece":"rack_plum","pos":[188.0,-92.0,0.01],"turn":0},{"piece":"baskets","pos":[260.4,-93.3,0.01],"turn":180.0},{"piece":"baskets","pos":[259.5,-91.8,0.01],"turn":194},{"piece":"pot_round","pos":[261.6,-89.9,0.01],"turn":180.0},{"piece":"vase","pos":[258.1,-89.8,0.01],"turn":180.0},{"piece":"cart","pos":[194.36,-100.0,0.01],"turn":0},{"piece":"baskets","pos":[196.4,-102.7,0.01],"turn":180},{"piece":"pot_rack","pos":[252.0,-97.0,0.01],"turn":0.0},{"piece":"pot_rack","pos":[252.0,-98.9,0.01],"turn":180},{"piece":"stack_crates","pos":[252.0,-101.9,0.01],"turn":0.0},{"piece":"cypress","pos":[12.0,-108.0,0.01],"turn":180},{"piece":"rack_saffron","pos":[60.0,-108.0,0.01],"turn":90},{"piece":"rack_red","pos":[108.0,-108.0,0.01],"turn":0},{"piece":"tree","pos":[164.0,-108.0,0.01],"turn":90},{"piece":"stall","pos":[212.0,-108.9,0.01],"turn":0.0},{"piece":"baskets","pos":[211.0,-105.0,0.01],"turn":0.0},{"piece":"rack_plum","pos":[220.0,-108.0,0.01],"turn":0},{"piece":"cart","pos":[45.64,-116.0,0.01],"turn":-180},{"piece":"baskets","pos":[43.6,-113.3,0.01],"turn":0},{"piece":"stall","pos":[164.0,-116.9,0.01],"turn":0.0},{"piece":"baskets","pos":[163.0,-113.0,0.01],"turn":0.0},{"piece":"stairs","pos":[132.0,-124.0,0.0],"turn":90},{"piece":"stall","pos":[148.9,-124.0,0.01],"turn":90.0},{"piece":"baskets","pos":[145.0,-125.0,0.01],"turn":90.0},{"piece":"stack_crates","pos":[188.0,-122.05,0.01],"turn":0.0},{"piece":"stack_crates","pos":[188.0,-125.85,0.01],"turn":180},{"piece":"stack_crates","pos":[17.9,-132.0,0.01],"turn":90.0},{"piece":"barrel","pos":[21.5,-134.5,0.01],"turn":90.0},{"piece":"barrel","pos":[21.5,-132.0,0.01],"turn":90.0},{"piece":"barrel","pos":[21.5,-129.5,0.01],"turn":90.0},{"piece":"stall","pos":[172.0,-132.9,0.01],"turn":0.0},{"piece":"baskets","pos":[171.0,-129.0,0.01],"turn":0.0},{"piece":"stack_crates","pos":[301.95,-132.0,0.01],"turn":-90.0},{"piece":"stack_crates","pos":[298.15,-132.0,0.01],"turn":90},{"piece":"rack_saffron","pos":[100.0,-140.0,0.01],"turn":0},{"piece":"stall","pos":[124.9,-140.0,0.01],"turn":90.0},{"piece":"baskets","pos":[121.0,-141.0,0.01],"turn":90.0},{"piece":"baskets","pos":[138.7,-140.4,0.01],"turn":90.0},{"piece":"baskets","pos":[140.2,-139.5,0.01],"turn":104},{"piece":"pot_round","pos":[142.1,-141.6,0.01],"turn":90.0},{"piece":"vase","pos":[142.2,-138.1,0.01],"turn":90.0},{"piece":"rack_red","pos":[196.0,-140.0,0.01],"turn":0},{"piece":"bolts","pos":[212.0,-140.0,0.01],"turn":-90.0},{"piece":"cart","pos":[156.0,-149.64,0.01],"turn":90},{"piece":"baskets","pos":[158.7,-147.6,0.01],"turn":270},{"piece":"well","pos":[164.0,-148.0,0.01],"turn":0.0},{"piece":"stall","pos":[179.1,-148.0,0.01],"turn":-90.0},{"piece":"baskets","pos":[183.0,-147.0,0.01],"turn":-90.0},{"piece":"rack_plum","pos":[196.0,-148.0,0.01],"turn":0},{"piece":"rack_saffron","pos":[116.0,-156.0,0.01],"turn":0},{"piece":"bolts","pos":[132.0,-156.0,0.01],"turn":90.0},{"piece":"stall","pos":[84.0,-164.9,0.01],"turn":0.0},{"piece":"baskets","pos":[83.0,-161.0,0.01],"turn":0.0},{"piece":"tree","pos":[92.0,-164.0,0.01],"turn":270},{"piece":"sacks","pos":[107.1,-164.0,0.01],"turn":90.0},{"piece":"baskets","pos":[110.4,-163.7,0.01],"turn":90.0},{"piece":"rack_red","pos":[116.0,-164.0,0.01],"turn":0},{"piece":"stall","pos":[148.0,-163.1,0.01],"turn":180.0},{"piece":"baskets","pos":[149.0,-167.0,0.01],"turn":180.0},{"piece":"sacks","pos":[164.0,-164.9,0.01],"turn":180.0},{"piece":"baskets","pos":[163.7,-161.6,0.01],"turn":180.0},{"piece":"stall","pos":[188.0,-163.1,0.01],"turn":180.0},{"piece":"baskets","pos":[189.0,-167.0,0.01],"turn":180.0},{"piece":"stack_crates","pos":[172.0,-173.95,0.01],"turn":180.0},{"piece":"stack_crates","pos":[172.0,-170.15,0.01],"turn":360},{"piece":"crate","pos":[204.7,-170.5,0.01],"turn":-90.0},{"piece":"crate","pos":[203.0,-173.7,0.01],"turn":-70},{"piece":"barrel","pos":[201.7,-170.7,0.01],"turn":-90.0},{"piece":"barrel","pos":[206.2,-173.7,0.01],"turn":-90.0},{"piece":"cart","pos":[122.36,-180.0,0.01],"turn":0},{"piece":"baskets","pos":[124.4,-182.7,0.01],"turn":180},{"piece":"palm_bed","pos":[148.0,-180.0,0.01],"turn":0},{"piece":"crate","pos":[93.5,-188.7,0.01],"turn":180.0},{"piece":"crate","pos":[90.3,-187.0,0.01],"turn":200},{"piece":"barrel","pos":[93.3,-185.7,0.01],"turn":180.0},{"piece":"barrel","pos":[90.3,-190.2,0.01],"turn":180.0},{"piece":"stall","pos":[140.0,-187.1,0.01],"turn":180.0},{"piece":"baskets","pos":[141.0,-191.0,0.01],"turn":180.0},{"piece":"stack_crates","pos":[164.0,-190.1,0.01],"turn":180.0},{"piece":"barrel","pos":[166.5,-186.5,0.01],"turn":180.0},{"piece":"barrel","pos":[164.0,-186.5,0.01],"turn":180.0},{"piece":"barrel","pos":[161.5,-186.5,0.01],"turn":180.0},{"piece":"tree","pos":[220.0,-188.0,0.01],"turn":180},{"piece":"stack_crates","pos":[309.95,-188.0,0.01],"turn":-90.0},{"piece":"stack_crates","pos":[306.15,-188.0,0.01],"turn":90},{"piece":"pillar","pos":[124.0,-196.0,0.0],"turn":0.0},{"piece":"lantern_wall","pos":[124.0,-194.75,8.6],"turn":180},{"piece":"pillar","pos":[140.0,-196.0,0.0],"turn":0.0},{"piece":"lantern_wall","pos":[140.0,-194.75,8.6],"turn":180},{"piece":"pillar","pos":[156.0,-196.0,0.0],"turn":0.0},{"piece":"lantern_wall","pos":[156.0,-194.75,8.6],"turn":180},{"piece":"cart","pos":[205.64,-196.0,0.01],"turn":-180},{"piece":"baskets","pos":[203.6,-193.3,0.01],"turn":0},{"piece":"tree","pos":[252.0,-196.0,0.01],"turn":270},{"piece":"cypress","pos":[180.0,-204.0,0.01],"turn":270},{"piece":"stack_crates","pos":[50.05,-212.0,0.01],"turn":90.0},{"piece":"stack_crates","pos":[53.85,-212.0,0.01],"turn":270},{"piece":"rack_plum","pos":[180.0,-212.0,0.01],"turn":90},{"piece":"palm_bed","pos":[244.0,-212.0,0.01],"turn":0},{"piece":"stack_crates","pos":[148.0,-217.9,0.01],"turn":0.0},{"piece":"barrel","pos":[145.5,-221.5,0.01],"turn":0.0},{"piece":"barrel","pos":[148.0,-221.5,0.01],"turn":0.0},{"piece":"barrel","pos":[150.5,-221.5,0.01],"turn":0.0},{"piece":"rack_saffron","pos":[212.0,-220.0,0.01],"turn":0},{"piece":"stack_crates","pos":[301.95,-220.0,0.01],"turn":-90.0},{"piece":"stack_crates","pos":[298.15,-220.0,0.01],"turn":90},{"piece":"stall","pos":[124.9,-236.0,0.01],"turn":90.0},{"piece":"baskets","pos":[121.0,-237.0,0.01],"turn":90.0},{"piece":"plank","pos":[252.0,-236.0,11.31],"turn":0},{"piece":"rack_red","pos":[284.0,-236.0,0.01],"turn":0},{"piece":"cypress","pos":[20.0,-244.0,0.01],"turn":0},{"piece":"bolts","pos":[212.0,-244.0,0.01],"turn":-90.0},{"piece":"rack_plum","pos":[284.0,-244.0,0.01],"turn":0},{"piece":"vat_indigo","pos":[52.0,-252.0,0.01],"turn":180.0},{"piece":"cart","pos":[100.0,-250.36,0.01],"turn":-90},{"piece":"baskets","pos":[97.3,-252.4,0.01],"turn":90},{"piece":"baskets","pos":[235.6,-250.7,0.01],"turn":0.0},{"piece":"baskets","pos":[236.5,-252.2,0.01],"turn":14},{"piece":"pot_round","pos":[234.4,-254.1,0.01],"turn":0.0},{"piece":"vase","pos":[237.9,-254.2,0.01],"turn":0.0},{"piece":"ladder","pos":[260.0,-249.5,0.0],"turn":0},{"piece":"stack_crates","pos":[301.95,-252.0,0.01],"turn":-90.0},{"piece":"stack_crates","pos":[298.15,-252.0,0.01],"turn":90},{"piece":"palm_bed","pos":[36.0,-260.0,0.01],"turn":0},{"piece":"tree","pos":[276.0,-260.0,0.01],"turn":180},{"piece":"cart","pos":[60.0,-269.64,0.01],"turn":90},{"piece":"baskets","pos":[62.7,-267.6,0.01],"turn":270},{"piece":"rack_saffron","pos":[220.0,-268.0,0.01],"turn":0},{"piece":"palm_bed","pos":[228.0,-268.0,0.01],"turn":90},{"piece":"bolts","pos":[268.0,-268.0,0.01],"turn":0.0},{"piece":"stairs","pos":[92.0,-276.0,0.0],"turn":90},{"piece":"cypress","pos":[124.0,-276.0,0.01],"turn":90},{"piece":"stack_crates","pos":[57.9,-284.0,0.01],"turn":90.0},{"piece":"barrel","pos":[61.5,-286.5,0.01],"turn":90.0},{"piece":"barrel","pos":[61.5,-284.0,0.01],"turn":90.0},{"piece":"barrel","pos":[61.5,-281.5,0.01],"turn":90.0},{"piece":"cart","pos":[242.36,-284.0,0.01],"turn":0},{"piece":"baskets","pos":[244.4,-286.7,0.01],"turn":180},{"piece":"stack_crates","pos":[108.0,-301.95,0.01],"turn":180.0},{"piece":"stack_crates","pos":[108.0,-298.15,0.01],"turn":360},{"piece":"cart","pos":[93.64,-308.0,0.01],"turn":-180},{"piece":"baskets","pos":[91.6,-305.3,0.01],"turn":0},{"piece":"cypress","pos":[220.0,-308.0,0.01],"turn":90}]},"teahouse":{"name":"teahouse","title":"TeaHouse","size":[32,32],"placements":[{"piece":"paving_tiles","pos":[4.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[4.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[12.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[20.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-4.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-12.0,-0.49],"turn":0.0},{"piece":"paving_tiles","pos":[28.0,-20.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[4.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[12.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[20.0,-28.0,-0.49],"turn":0.0},{"piece":"paving_bricks","pos":[28.0,-28.0,-0.49],"turn":0.0},{"piece":"wall2_window","pos":[4.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[12.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[20.0,-0.0,0.0],"turn":180},{"piece":"wall2_plain","pos":[0.0,-4.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[0.0,-12.0,0.0],"turn":-90},{"piece":"wall2_window","pos":[0.0,-20.0,0.0],"turn":-90},{"piece":"wall2_plain","pos":[24.0,-4.0,0.0],"turn":90},{"piece":"wall2_door","pos":[24.0,-12.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[24.0,-20.0,0.0],"turn":90},{"piece":"wall2_window","pos":[4.0,-24.0,0.0],"turn":0},{"piece":"wall2_door","pos":[12.0,-24.0,0.0],"turn":0},{"piece":"wall2_window","pos":[20.0,-24.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[4.0,-32.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[12.0,-32.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[20.0,-32.0,0.0],"turn":0},{"piece":"wall2_arcade","pos":[0.0,-28.0,0.0],"turn":-90},{"piece":"wall2_arcade","pos":[24.0,-28.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[28.0,-0.0,0.0],"turn":180},{"piece":"wall2_window","pos":[32.0,-4.0,0.0],"turn":90},{"piece":"wall2_door","pos":[32.0,-12.0,0.0],"turn":90},{"piece":"wall2_window","pos":[32.0,-20.0,0.0],"turn":90},{"piece":"wall2_plain","pos":[28.0,-24.0,0.0],"turn":0},{"piece":"corner2","pos":[0,0,0.0],"turn":0.0},{"piece":"corner2","pos":[32,0,0.0],"turn":0.0},{"piece":"corner2","pos":[32,-24,0.0],"turn":0.0},{"piece":"corner2","pos":[24,-32,0.0],"turn":0.0},{"piece":"corner2","pos":[0,-32,0.0],"turn":0.0},{"piece":"corner2","pos":[24,-24,0.0],"turn":0.0},{"piece":"corner2","pos":[0,-24,0.0],"turn":0.0},{"piece":"wall2_arcade","pos":[12.0,-8.0,0.0],"turn":360},{"piece":"wall2_arcade","pos":[12.0,-16.0,0.0],"turn":180},{"piece":"wall2_arcade","pos":[16.0,-12.0,0.0],"turn":270},{"piece":"wall2_arcade","pos":[8.0,-12.0,0.0],"turn":90},{"piece":"corner2","pos":[8,-8,0.0],"turn":0.0},{"piece":"corner2","pos":[16,-8,0.0],"turn":0.0},{"piece":"corner2","pos":[8,-16,0.0],"turn":0.0},{"piece":"corner2","pos":[16,-16,0.0],"turn":0.0},{"piece":"stairs_narrow","pos":[12,-2.5,0],"turn":-90},{"piece":"stairs","pos":[28,-28,0],"turn":0},{"piece":"floor","pos":[4.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,11.0],"turn":0.0},{"piece":"floor","pos":[4.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[12.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[20.0,-28.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-4.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-12.0,11.0],"turn":0.0},{"piece":"floor","pos":[28.0,-20.0,11.0],"turn":0.0},{"piece":"wall2_upper_window","pos":[4.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper","pos":[12.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper_window","pos":[20.0,-0.0,12.0],"turn":180},{"piece":"wall2_upper_window","pos":[0.0,-4.0,12.0],"turn":-90},{"piece":"wall2_upper","pos":[0.0,-12.0,12.0],"turn":-90},{"piece":"wall2_upper_window","pos":[0.0,-20.0,12.0],"turn":-90},{"piece":"wall2_upper_window","pos":[24.0,-4.0,12.0],"turn":90},{"piece":"wall2_upper_door","pos":[24.0,-12.0,12.0],"turn":90},{"piece":"wall2_upper_window","pos":[24.0,-20.0,12.0],"turn":90},{"piece":"wall2_upper_window","pos":[4.0,-24.0,12.0],"turn":0},{"piece":"wall2_upper_door","pos":[12.0,-24.0,12.0],"turn":0},{"piece":"wall2_upper_window","pos":[20.0,-24.0,12.0],"turn":0},{"piece":"corner2_upper","pos":[0,0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[24,0,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[24,-24,12.0],"turn":0.0},{"piece":"corner2_upper","pos":[0,-24,12.0],"turn":0.0},{"piece":"parapet_pierced","pos":[8.0,-12.0,12.06],"turn":-90},{"piece":"parapet_pierced","pos":[16.0,-12.0,12.06],"turn":90},{"piece":"parapet_pierced","pos":[12.0,-16.0,12.06],"turn":0},{"piece":"parapet_pierced","pos":[8.0,-4.0,12.06],"turn":-90},{"piece":"parapet_pierced","pos":[4.0,-32.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[12.0,-32.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[20.0,-32.0,12.0],"turn":0},{"piece":"parapet_pierced","pos":[0.0,-28.0,12.0],"turn":-90},{"piece":"parapet_pierced","pos":[24.0,-28.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[28.0,-0.0,12.0],"turn":180},{"piece":"parapet_pierced","pos":[32.0,-4.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[32.0,-12.0,12.0],"turn":90},{"piece":"parapet_pierced","pos":[32.0,-20.0,12.0],"turn":90},{"piece":"parapet_corner","pos":[0,-32,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[24,-32,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32,0,12.0],"turn":0.0},{"piece":"parapet_corner","pos":[32,-24,12.0],"turn":0.0},{"piece":"floor","pos":[4.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[12.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[20.0,-4.0,23.0],"turn":0.0},{"piece":"floor","pos":[4.0,-12.0,23.0],"turn":0.0},{"piece":"dome","pos":[12.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[20.0,-12.0,23.0],"turn":0.0},{"piece":"floor","pos":[4.0,-20.0,23.0],"turn":0.0},{"piece":"floor","pos":[12.0,-20.0,23.0],"turn":0.0},{"piece":"floor","pos":[20.0,-20.0,23.0],"turn":0.0},{"piece":"parapet_plain","pos":[4.0,-0.0,24.0],"turn":180},{"piece":"parapet_crenel","pos":[4.0,-24.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[12.0,-0.0,24.0],"turn":180},{"piece":"parapet_crenel","pos":[12.0,-24.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[20.0,-0.0,24.0],"turn":180},{"piece":"parapet_crenel","pos":[20.0,-24.0,24.0],"turn":0},{"piece":"parapet_plain","pos":[0.0,-4.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[24.0,-4.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-12.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[24.0,-12.0,24.0],"turn":90},{"piece":"parapet_plain","pos":[0.0,-20.0,24.0],"turn":-90},{"piece":"parapet_plain","pos":[24.0,-20.0,24.0],"turn":90},{"piece":"parapet_corner","pos":[0,0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[24,0,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[24,-24,24.0],"turn":0.0},{"piece":"parapet_corner","pos":[0,-24,24.0],"turn":0.0},{"piece":"counter","pos":[3.1,-12,0.01],"turn":90},{"piece":"shelf","pos":[0.5,-9.5,5.2],"turn":90},{"piece":"shelf","pos":[0.5,-14.5,5.2],"turn":90},{"piece":"divan","pos":[1.7,-4.0,0.0],"turn":90},{"piece":"divan","pos":[1.7,-20.6,0.0],"turn":90},{"piece":"divan","pos":[22.3,-4.0,0.0],"turn":-90},{"piece":"divan","pos":[22.3,-20.0,0.0],"turn":-90},{"piece":"rug","pos":[12,-12,0.01],"turn":0},{"piece":"rug","pos":[4.6,-4.9,0.01],"turn":90},{"piece":"rug","pos":[19.4,-4.6,0.01],"turn":0},{"piece":"rug","pos":[19.2,-20,0.01],"turn":90},{"piece":"rug","pos":[5.0,-20.4,0.01],"turn":0},{"piece":"tea_table","pos":[19.2,-4.4,0.01],"turn":20},{"piece":"tea_table","pos":[19.0,-20,0.01],"turn":20},{"piece":"tea_table","pos":[5.2,-20.2,0.01],"turn":20},{"piece":"lantern","pos":[4,-4,10.4],"turn":0.0},{"piece":"lantern","pos":[20,-4,10.4],"turn":0.0},{"piece":"lantern","pos":[4,-20,10.4],"turn":0.0},{"piece":"lantern","pos":[20,-20,10.4],"turn":0.0},{"piece":"lantern","pos":[20,-12,10.4],"turn":0.0},{"piece":"lantern","pos":[12,-20,10.4],"turn":0.0},{"piece":"lantern","pos":[4.0,-28,10.4],"turn":0.0},{"piece":"lantern","pos":[12.0,-28,10.4],"turn":0.0},{"piece":"lantern","pos":[20.0,-28,10.4],"turn":0.0},{"piece":"lantern_wall","pos":[15.5,-8.5,8.8],"turn":0},{"piece":"lantern_wall","pos":[15.5,-15.5,8.8],"turn":-90},{"piece":"lantern_wall","pos":[8.5,-15.5,8.8],"turn":180},{"piece":"lantern_wall","pos":[8.5,-8.5,8.8],"turn":90},{"piece":"pot_tall","pos":[9.2,-25.6,0.0],"turn":0.0},{"piece":"pot_round","pos":[14.9,-25.4,0.0],"turn":0.0},{"piece":"sacks","pos":[28,-4.2,0],"turn":90},{"piece":"barrel","pos":[26.2,-21.6,0.0],"turn":0.0},{"piece":"barrel","pos":[28.6,-22.2,0.0],"turn":0.0},{"piece":"crate","pos":[30,-20.6,0],"turn":15},{"piece":"shelf","pos":[24.5,-4.0,5.2],"turn":90},{"piece":"divan","pos":[4.0,-1.7,12.06],"turn":0},{"piece":"divan","pos":[1.7,-12.0,12.06],"turn":90},{"piece":"divan","pos":[22.3,-4.0,12.06],"turn":-90},{"piece":"divan","pos":[4.0,-22.3,12.06],"turn":180},{"piece":"divan","pos":[20.0,-22.3,12.06],"turn":180},{"piece":"rug","pos":[4.8,-5.2,12.06],"turn":0},{"piece":"rug","pos":[20,-12,12.06],"turn":90},{"piece":"rug","pos":[12,-20.4,12.06],"turn":0},{"piece":"tea_table","pos":[4.8,-5.4,12.06],"turn":35},{"piece":"tea_table","pos":[4.6,-20.4,12.06],"turn":35},{"piece":"tea_table","pos":[19.4,-20.4,12.06],"turn":35},{"piece":"lantern","pos":[4,-12,22.4],"turn":0.0},{"piece":"lantern","pos":[20,-4,22.4],"turn":0.0},{"piece":"lantern","pos":[4,-20,22.4],"turn":0.0},{"piece":"lantern","pos":[20,-20,22.4],"turn":0.0},{"piece":"pergola","pos":[28.0,-4.0,12.06],"turn":0.0},{"piece":"pergola","pos":[28.0,-12.0,12.06],"turn":0.0},{"piece":"rug","pos":[28,-8,12.06],"turn":90},{"piece":"tea_table","pos":[28,-8,12.06],"turn":0.0},{"piece":"divan","pos":[28.0,-1.7,12.06],"turn":0},{"piece":"pot_round","pos":[30.6,-22,12.06],"turn":0.0},{"piece":"vase","pos":[26.2,-22.6,12.06],"turn":0.0},{"piece":"rug","pos":[12,-28,12.06],"turn":0.0},{"piece":"tea_table","pos":[5,-28,12.06],"turn":0.0},{"piece":"pot_tall","pos":[22,-30.4,12.06],"turn":0.0},{"piece":"sign_tea","pos":[8,-32.5,9.6],"turn":0.0},{"piece":"lantern_wall","pos":[16,-32.5,8.6],"turn":0.0},{"piece":"lantern_wall","pos":[8.6,-24.5,8.6],"turn":0},{"piece":"lantern_wall","pos":[15.4,-24.5,8.6],"turn":0},{"piece":"banner","pos":[8,-24.5,22.6],"turn":0.0},{"piece":"banner","pos":[16,-24.5,22.6],"turn":0.0},{"piece":"banner","pos":[-0.5,-12,22.6],"turn":-90},{"piece":"bougainvillea","pos":[20,-32.5,15.0],"turn":0.0},{"piece":"bougainvillea","pos":[32.5,-20,15.0],"turn":90},{"piece":"bougainvillea","pos":[4,0.5,27.0],"turn":180},{"piece":"lantern_wall","pos":[32.5,-8.4,8.6],"turn":90}],"fills":[{"pos":[12.0,-12.0,19.0]}]},"townwall":{"name":"townwall","title":"TownWall","size":[320.0,320.0],"placements":[{"piece":"townwall","pos":[12.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[20.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[28.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[36.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[44.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[52.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[60.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[68.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[76.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[84.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[92.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[100.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[108.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[116.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[124.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[132.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[140.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[148.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[156.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[164.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[172.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[180.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[188.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[196.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[204.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[212.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[220.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[228.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[236.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[244.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[252.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[260.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[268.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[276.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[284.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[292.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[300.0,-6.75,0.0],"turn":0},{"piece":"townwall","pos":[308.0,-6.75,0.0],"turn":0},{"piece":"townwall_tower","pos":[60.0,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[124.0,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[196.0,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[252.0,-5.3,0.0],"turn":0},{"piece":"townwall","pos":[12.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[20.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[28.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[36.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[44.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[52.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[60.0,-313.25,0.0],"turn":180},{"piece":"towngate","pos":[68.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[76.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[84.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[92.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[100.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[108.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[116.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[124.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[132.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[140.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[148.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[156.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[164.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[172.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[180.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[188.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[196.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[204.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[212.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[220.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[228.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[236.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[244.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[252.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[260.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[268.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[276.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[284.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[292.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[300.0,-313.25,0.0],"turn":180},{"piece":"townwall","pos":[308.0,-313.25,0.0],"turn":180},{"piece":"townwall_tower","pos":[52.0,-314.7,0.0],"turn":180},{"piece":"townwall_tower","pos":[84.0,-314.7,0.0],"turn":180},{"piece":"townwall_tower","pos":[140.0,-314.7,0.0],"turn":180},{"piece":"townwall_tower","pos":[212.0,-314.7,0.0],"turn":180},{"piece":"townwall_tower","pos":[268.0,-314.7,0.0],"turn":180},{"piece":"townwall","pos":[6.75,-12.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-20.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-28.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-36.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-44.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-52.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-60.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-68.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-76.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-84.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-92.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-100.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-108.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-116.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-124.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-132.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-140.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-148.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-156.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-164.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-172.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-180.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-188.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-196.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-204.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-212.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-220.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-228.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-236.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-244.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-252.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-260.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-268.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-276.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-284.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-292.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-300.0,0.0],"turn":90},{"piece":"townwall","pos":[6.75,-308.0,0.0],"turn":90},{"piece":"townwall_tower","pos":[5.3,-52.0,0.0],"turn":90},{"piece":"townwall_tower","pos":[5.3,-116.0,0.0],"turn":90},{"piece":"townwall_tower","pos":[5.3,-172.0,0.0],"turn":90},{"piece":"townwall_tower","pos":[5.3,-244.0,0.0],"turn":90},{"piece":"townwall","pos":[313.25,-12.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-20.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-28.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-36.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-44.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-52.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-60.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-68.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-76.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-84.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-92.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-100.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-108.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-116.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-124.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-132.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-140.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-148.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-156.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-164.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-172.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-180.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-188.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-196.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-204.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-212.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-220.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-228.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-236.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-244.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-252.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-260.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-268.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-276.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-284.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-292.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-300.0,0.0],"turn":-90},{"piece":"townwall","pos":[313.25,-308.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[314.7,-76.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[314.7,-140.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[314.7,-204.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[314.7,-268.0,0.0],"turn":-90},{"piece":"townwall_tower","pos":[5.3,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[5.3,-314.7,0.0],"turn":0},{"piece":"townwall_tower","pos":[314.7,-5.3,0.0],"turn":0},{"piece":"townwall_tower","pos":[314.7,-314.7,0.0],"turn":0}]}}]=]) :: any
 ]==] },
 	{ path = { "ServerStorage", "DesertFps", "Combat", "Combat" }, class = "ModuleScript", source = [=[
 --!strict
@@ -6731,6 +7502,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local CombatConfig = require(ReplicatedStorage:WaitForChild("DesertFps").Combat.CombatConfig)
+local Fights = require(script.Parent.Fights)
 local Hitboxes = require(script.Parent.Hitboxes)
 
 local Combat = {}
@@ -6794,9 +7566,11 @@ function Combat.all(): { Instance }
 end
 
 -- Takes `amount` off the victim's armor, then its health. Returns what was taken and whether it killed.
+-- Nothing is taken from someone the attacker is not fighting: their own side, another match, the lobby
+-- (Combat/Fights).
 function Combat.damage(victim: Model, amount: number, hit: Hit): (number, boolean)
 	local humanoid = victim:FindFirstChildOfClass("Humanoid")
-	if not (combatants[victim] and humanoid and humanoid.Health > 0) then
+	if not (combatants[victim] and humanoid and humanoid.Health > 0) or not Fights.hurts(hit.attacker, victim) then
 		return 0, false
 	end
 	local armor = (victim:GetAttribute("Armor") :: number?) or 0
@@ -6840,7 +7614,9 @@ local TownBuilder = require(script.Parent.Parent.Town.TownBuilder)
 
 local Dummies = {}
 
-export type Spot = { Row: number, Column: number, Armor: string, Pace: number? }
+-- A dummy stands in the middle of a plan cell of the town (Row, Column), or at a place of its own (At: where
+-- its feet are, and which way it looks).
+export type Spot = { Row: number?, Column: number?, At: CFrame?, Armor: string, Pace: number? }
 
 local FOLDER = "Dummies"
 -- A dummy is one flat colour, so nobody takes it for a player.
@@ -6852,10 +7628,10 @@ local folder: Folder? = nil
 -- Moves on each time the dummies are stood or sent away: one that was to stand up again then does not.
 local turn = 0
 
-local function pace(humanoid: Humanoid, middle: Vector3, reach: number)
+local function pace(humanoid: Humanoid, middle: Vector3, reach: number, along: Vector3)
 	local side = 1
 	while humanoid.Health > 0 and humanoid.Parent do
-		humanoid:MoveTo(middle + Vector3.new(side * reach / 2, 0, 0))
+		humanoid:MoveTo(middle + along * (side * reach / 2))
 		humanoid.MoveToFinished:Wait()
 		side = -side
 	end
@@ -6879,8 +7655,9 @@ local function stand(spot: Spot, into: Instance, mine: number)
 	humanoid.DisplayName = if spot.Armor == "none" then "Dummy (no armor)" else `Dummy ({spot.Armor} armor)`
 	humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOn
 
-	-- Middle of the plan cell, standing on the street.
-	local at = TownBuilder.cellCorner(spot.Row, spot.Column) * CFrame.new(4, humanoid.HipHeight + 1.5, 4)
+	-- Middle of the plan cell, standing on the street; or where it is told.
+	local feet = spot.At or TownBuilder.cellCorner(spot.Row or 0, spot.Column or 0) * CFrame.new(4, 0, 4)
+	local at = feet * CFrame.new(0, humanoid.HipHeight + 1.5, 0)
 	model:PivotTo(at)
 	model.Parent = into
 	local root = model:FindFirstChild("HumanoidRootPart")
@@ -6894,7 +7671,7 @@ local function stand(spot: Spot, into: Instance, mine: number)
 		task.delay(CombatConfig.RespawnSeconds, stand, spot, into, mine)
 	end)
 	if spot.Pace then
-		task.spawn(pace, humanoid, at.Position, spot.Pace)
+		task.spawn(pace, humanoid, at.Position, spot.Pace, at.RightVector)
 	end
 end
 
@@ -6922,6 +7699,110 @@ function Dummies.start(spots: { Spot })
 end
 
 return Dummies
+]=] },
+	{ path = { "ServerStorage", "DesertFps", "Combat", "Fights" }, class = "ModuleScript", source = [=[
+--!strict
+-- Who is fighting whom. Server only.
+-- Several matches go on at once in different parts of the town (Rounds/Rounds), beside the lobby
+-- (Lobby/Lobby), and what one player does must not reach into a match that is not theirs: a stray shot, a
+-- flash seen from the next arena, a dart. Rounds enters every duelist here with their match and their side;
+-- combat, the weapons and the utility ask what one fighter is to another.
+
+local Players = game:GetService("Players")
+
+local Fights = {}
+
+-- What the one who did something is to the body it reached:
+--   "self"    their own body, in a match
+--   "foe"     the other side of their match
+--   "friend"  their own side
+--   "open"    a body that is nobody's (a target dummy), or something nobody did (a test)
+--   "apart"   anything else: another match, the lobby
+export type Relation = "self" | "foe" | "friend" | "open" | "apart"
+
+type Place = { fight: any, side: string }
+
+-- Players and bots (Bot/Bot), by themselves.
+local places: { [any]: Place } = {}
+-- Players who watch a match they are not in.
+local watching: { [Player]: any } = {}
+
+function Fights.enter(who: any, fight: any, side: string)
+	places[who] = { fight = fight, side = side }
+end
+
+function Fights.leave(who: any)
+	places[who] = nil
+end
+
+-- The match someone is in and their side of it; nil for anyone who is in none.
+function Fights.of(who: any?): (any?, string?)
+	local place = who and places[who]
+	if place then
+		return place.fight, place.side
+	end
+	return nil, nil
+end
+
+-- Whose body it is: a player, or a bot that is in a match.
+function Fights.owner(character: Instance): any?
+	local player = Players:GetPlayerFromCharacter(character)
+	if player then
+		return player
+	end
+	for who in places do
+		if who.Character == character then
+			return who
+		end
+	end
+	return nil
+end
+
+function Fights.relation(by: any?, victim: Instance): Relation
+	local theirs = Fights.owner(victim)
+	if theirs == nil or by == nil then
+		return "open"
+	end
+	local mine, their = places[by], places[theirs]
+	if not (mine and their) or mine.fight ~= their.fight then
+		return "apart"
+	elseif by == theirs then
+		return "self"
+	end
+	return if mine.side == their.side then "friend" else "foe"
+end
+
+-- Whether what `by` did can hurt that body.
+function Fights.hurts(by: any?, victim: Instance): boolean
+	local relation = Fights.relation(by, victim)
+	return relation == "foe" or relation == "self" or relation == "open"
+end
+
+-- A player watches that match from outside it (nil: none).
+function Fights.watch(player: Player, fight: any?)
+	watching[player] = fight
+end
+
+-- The players who should be told what happens in a match: those in it and those who watch it. For nil,
+-- everyone who is in no match and watches none.
+function Fights.audience(fight: any?): { Player }
+	local found = {}
+	for _, player in Players:GetPlayers() do
+		local place = places[player]
+		local theirs = if place then place.fight else watching[player]
+		if theirs == fight then
+			table.insert(found, player)
+		end
+	end
+	return found
+end
+
+Players.PlayerRemoving:Connect(function(player)
+	places[player] = nil
+	watching[player] = nil
+end)
+
+return Fights
 ]=] },
 	{ path = { "ServerStorage", "DesertFps", "Combat", "Hitboxes" }, class = "ModuleScript", source = [=[
 --!strict
@@ -7526,6 +8407,7 @@ type Entity = {
 	holds: { Entity }, -- pieces it can hold up (holders and beside, the other way round)
 	down: boolean,
 	back: number, -- for a loose piece that is down: when it may be put back (os.clock)
+	era: number, -- moves on each time the piece is stood up again: a collapse still on its way to it is over
 }
 
 local random = Random.new()
@@ -7535,8 +8417,6 @@ local roots: { Instance } = {}
 local all: { Entity } = {}
 -- Seconds until a destroyed piece is stood up again (a testing aid, DevConfig.RebuildSeconds); nil in a real round.
 local rebuildSeconds: number? = nil
--- Moves on each time everything is stood up again: a collapse that was still running then is over.
-local era = 0
 -- Loose pieces that fell and lie as rubble.
 local fallen: { [Instance]: true } = {}
 
@@ -7618,6 +8498,7 @@ local function newEntity(piece: string, instance: Instance, lo: Vector3, hi: Vec
 		holds = {},
 		down = false,
 		back = 0,
+		era = 0,
 	}
 end
 
@@ -7810,9 +8691,9 @@ local function settle(gone: Entity)
 		if firm[entity] == nil then
 			entity.down = true
 			local away = ((entity.lo + entity.hi) / 2 - from).Magnitude
-			local now = era
+			local now = entity.era
 			task.delay(away / Rules.Speed, function()
-				if era == now then
+				if entity.era == now then
 					bringDown(entity)
 				end
 			end)
@@ -7956,14 +8837,15 @@ function Structure.register(root: Instance, groundY: number): { pieces: number, 
 end
 
 -- Stands everything up again as it was built: what came down, and what was only damaged. Rubble is cleared
--- away. Returns how many pieces had to be stood up or mended.
-function Structure.restore(): number
-	era += 1
+-- away. `inside`, if given, says which part of the town: only what stands there (by its middle) is touched.
+-- Returns how many pieces had to be stood up or mended.
+function Structure.restore(inside: ((at: Vector3) -> boolean)?): number
 	local count = 0
 	for _, entity in all do
-		if not entity.home:IsDescendantOf(workspace) then
+		if not entity.home:IsDescendantOf(workspace) or (inside and not inside((entity.lo + entity.hi) / 2)) then
 			continue
 		end
+		entity.era += 1
 		if entity.breakable then
 			local standing = entity.instance
 			local whole = standing.Parent ~= nil
@@ -7986,7 +8868,10 @@ function Structure.restore(): number
 		end
 	end
 	for rubble in fallen do
-		rubble:Destroy()
+		local at = if rubble:IsA("PVInstance") then rubble:GetPivot().Position else nil
+		if not (inside and at) or inside(at) then
+			rubble:Destroy()
+		end
 	end
 	return count
 end
@@ -8715,6 +9600,1009 @@ function RouteTimer.run(model: Model, routes: { Route }): { Result }
 end
 
 return RouteTimer
+]=] },
+	{ path = { "ServerStorage", "DesertFps", "Lobby", "Lobby" }, class = "ModuleScript", source = [=[
+--!strict
+-- The lobby. Server only: it decides who is where, and who fights whom.
+--
+-- Everyone who is not in a match is in the lobby (Workspace.Lobby, built by Lobby/LobbyBuilder): they have a
+-- body there, every weapon to try on the range's dummies, and can hurt nobody. A match is asked for by
+--   a pad      a pair of plates on the ground. A match starts LobbyConfig.PadSeconds after each plate holds
+--              as many as the pad's mode has on a side; who stands on which plate is on which side. A bot's
+--              pad has one plate
+--   the line   LobbyConfig.Modes, by name, from the menu: the first to ask are matched with each other
+-- A match is played by Rounds/Rounds in an arena of the town that no match going on overlaps; with none free
+-- the sides wait in the lobby. When it is over its players stand in the lobby again.
+-- Someone in the lobby can watch a match: they have no body and look down on its arena.
+--
+-- A client asks with the Duel remote:
+--   ("queue", mode)   joins the line for that mode (a mode with a bot starts at once)
+--   ("leave")         leaves the line, stops watching, or gives up the match they are in (it is lost)
+--   ("watch", what)   watches a match: its id, or "next" / "previous" for the one after or before
+--   ("skill", name)   how good the bots they duel are (LobbyConfig.BotSkills)
+-- and reads its own attributes: "Queue" (the mode they are in line for, "arena" once matched and waiting for
+-- one, nil otherwise), "Starts" (server time their pad's match begins), "Watch" (the id of the match they
+-- watch), "BotSkill", "Town" (a test: they practise in the town). After a match each player is sent Summary:
+--   { mode, won (true, false, or nil for nobody), scores = { theirs, the others' }, reason, ... } with
+-- whatever Lobby.Summarise adds (Profile/Profile: what it did to their record).
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+local Config = require(Shared.Lobby.LobbyConfig)
+local CombatConfig = require(Shared.Combat.CombatConfig)
+local HudConfig = require(Shared.Client.HudConfig)
+local RoundConfig = require(Shared.Rounds.RoundConfig)
+local DesertFps = script.Parent.Parent
+local Arena = require(DesertFps.Rounds.Arena)
+local Bodies = require(DesertFps.Rounds.Bodies)
+local Bot = require(DesertFps.Bot.Bot)
+local BotConfig = require(DesertFps.Bot.BotConfig)
+local Dummies = require(DesertFps.Combat.Dummies)
+local Fights = require(DesertFps.Combat.Fights)
+local Rounds = require(DesertFps.Rounds.Rounds)
+local Structure = require(DesertFps.Destruction.Structure)
+
+local Lobby = {}
+
+-- What practising in the town is like (DevConfig): a test.
+export type Dev = { SpawnPath: { string }?, Dummies: { Dummies.Spot }?, RebuildSeconds: number?, TestHooks: boolean? }
+
+-- Called when a match is over, before its players are back in the lobby: what it adds to each player's
+-- summary, by player.
+Lobby.Summarise = nil :: ((result: Rounds.Result) -> { [Player]: { [string]: any } })?
+-- Called for every body that is stood in the lobby, to hang a name over its head.
+Lobby.Plate = nil :: ((player: Player, character: Model) -> ())?
+
+type Pad = {
+	mode: string,
+	plates: { [string]: BasePart }, -- "A" and, unless it is a bot's, "B"
+	on: { [string]: { Player } },
+	since: number?, -- when it was last found full
+	status: TextLabel?,
+}
+-- Two sides that have been matched and wait for an arena.
+type Waiting = { a: { Player }, b: { Player }, mode: string }
+
+local dev: Dev = {}
+local folder: Instance
+local spawns: { CFrame } = {}
+-- What a new body is made on: in the lobby, and in the town (a test).
+local lobbySpawn: SpawnLocation? = nil
+local townSpawn: SpawnLocation? = nil
+local rangeSpots: { Dummies.Spot } = {}
+local pads: { Pad } = {}
+-- Where each player is: "lobby", "watch", "town" (a test), or the match they are in.
+local where: { [Player]: any } = {}
+local lines: { [string]: { Player } } = {}
+local waiting: { Waiting } = {}
+local watched: { [Player]: Rounds.Match } = {}
+local askedAt: { [Player]: number } = {}
+local random = Random.new()
+local remotes: { [string]: RemoteEvent } = {}
+local town = false -- a test: everyone practises in the town, and no match starts
+local botsOnly = false -- a test: bots fight each other, match after match
+local botsArena: string? = nil
+
+local function inLobby(player: Player): boolean
+	return where[player] == "lobby"
+end
+
+-- Stands a player in the lobby with a new body.
+local function toLobby(player: Player)
+	if player.Parent ~= Players then
+		return
+	end
+	where[player] = if town then "town" else "lobby"
+	watched[player] = nil
+	Fights.watch(player, nil)
+	player:SetAttribute("Watch", nil)
+	player:SetAttribute("Town", if town then true else nil)
+	player.RespawnLocation = if town then townSpawn else lobbySpawn
+	if town then
+		-- A test: alone in the town, where Roblox puts them (the practice spawn), and their own enemy.
+		Fights.enter(player, "town", tostring(player.UserId))
+		Bodies.stand(player)
+		return
+	end
+	Fights.leave(player)
+	local at = if #spawns > 0 then spawns[random:NextInteger(1, #spawns)] else nil
+	local character = Bodies.stand(player, at)
+	if character and where[player] == "lobby" and Lobby.Plate then
+		Lobby.Plate(player, character)
+	end
+end
+
+-- Takes a player out of every line and off the list of those waiting for an arena.
+local function unqueue(player: Player)
+	for _, line in lines do
+		local at = table.find(line, player)
+		if at then
+			table.remove(line, at)
+		end
+	end
+	for index = #waiting, 1, -1 do
+		local each = waiting[index]
+		if table.find(each.a, player) or table.find(each.b, player) then
+			table.remove(waiting, index)
+			for _, other in each.a do
+				other:SetAttribute("Queue", nil)
+			end
+			for _, other in each.b do
+				other:SetAttribute("Queue", nil)
+			end
+		end
+	end
+	player:SetAttribute("Queue", nil)
+end
+
+local function isWaiting(player: Player): boolean
+	for _, each in waiting do
+		if table.find(each.a, player) or table.find(each.b, player) then
+			return true
+		end
+	end
+	return false
+end
+
+-- An arena no match going on overlaps, or nil. While more players are about than this match takes, one
+-- that leaves another arena free for them is preferred.
+local function pickArena(taking: number): string?
+	local busy = {}
+	for _, m in Rounds.matches() do
+		table.insert(busy, m.arena)
+	end
+	local function free(key: string, also: string?): boolean
+		for _, other in busy do
+			if Arena.overlap(key, other) then
+				return false
+			end
+		end
+		return not (also and Arena.overlap(key, also))
+	end
+	local open, roomy = {}, {}
+	for _, key in RoundConfig.Arenas do
+		if free(key) then
+			table.insert(open, key)
+			for _, other in RoundConfig.Arenas do
+				if other ~= key and free(other, key) then
+					table.insert(roomy, key)
+					break
+				end
+			end
+		end
+	end
+	local idle = 0
+	for _, player in Players:GetPlayers() do
+		if where[player] == "lobby" or where[player] == "watch" then
+			idle += 1
+		end
+	end
+	local from = if idle - taking >= 2 and #roomy > 0 then roomy else open
+	return if #from > 0 then from[random:NextInteger(1, #from)] else nil
+end
+
+-- Sends everyone who watched a match that is over on to another, or back to the lobby.
+local function unwatch(m: Rounds.Match)
+	for player, theirs in watched do
+		if theirs == m then
+			local others = Rounds.matches()
+			local nextOne = others[1]
+			if nextOne and nextOne.site then
+				watched[player] = nextOne
+				Fights.watch(player, nextOne)
+				player:SetAttribute("Watch", nextOne.id)
+				Bodies.take(player, nextOne.site.focus)
+			else
+				task.spawn(toLobby, player)
+			end
+		end
+	end
+end
+
+-- Plays a match in a thread of its own, and puts its players back in the lobby after it.
+local function play(a: { any }, b: { any }, mode: string, arena: string)
+	for _, side in { a, b } do
+		for _, player in side do
+			if not Bot.is(player) then
+				unqueue(player)
+				player:SetAttribute("Starts", nil)
+			end
+		end
+	end
+	local spec: Rounds.Spec = { a = a, b = b, arena = arena, mode = mode }
+	task.spawn(function()
+		local result = Rounds.play(spec)
+		local m = result.match
+		local extra = if Lobby.Summarise then Lobby.Summarise(result) else {}
+		unwatch(m)
+		for _, who in m.started do
+			if Bot.is(who) then
+				who:Destroy()
+			elseif who.Parent == Players then
+				local side = m.sides[who]
+				local mine, theirs = result.scores[1], result.scores[2]
+				if side == "B" then
+					mine, theirs = theirs, mine
+				end
+				local summary: { [string]: any } = extra[who] or {}
+				summary.mode = mode
+				summary.won = if result.winner == nil then nil else result.winner == side
+				summary.scores = { mine, theirs }
+				summary.reason = result.reason
+				-- Someone who gave the match up is in the lobby already, and knows how it went.
+				if where[who] == m then
+					remotes.Summary:FireClient(who, summary)
+					task.spawn(toLobby, who)
+				end
+			end
+		end
+	end)
+	-- Rounds.play has entered everyone in the match before it first waited: `where` names it from now.
+	for _, side in { a, b } do
+		for _, player in side do
+			local m = Rounds.of(player)
+			if m and not Bot.is(player) then
+				where[player] = m
+			end
+		end
+	end
+end
+
+-- Starts a match between two sides of players, or lists them as waiting for an arena.
+local function start(a: { Player }, b: { Player }, mode: string)
+	local settings = (Config.Modes :: any)[mode]
+	local arena = pickArena(#a + #b)
+	if not arena then
+		for _, side in { a, b } do
+			for _, player in side do
+				unqueue(player)
+			end
+		end
+		for _, side in { a, b } do
+			for _, player in side do
+				player:SetAttribute("Queue", "arena")
+				player:SetAttribute("Starts", nil)
+			end
+		end
+		table.insert(waiting, { a = a, b = b, mode = mode })
+		return
+	end
+	local second: { any } = b
+	if settings.Bot then
+		second = {}
+		for index = 1, settings.Size do
+			local skill = a[1]:GetAttribute("BotSkill") :: string?
+			local name = if settings.Size > 1 then `{BotConfig.Name} {index}` else BotConfig.Name
+			table.insert(second, Bot.new(name, skill or Config.BotSkill))
+		end
+	end
+	play(a, second, mode, arena)
+end
+
+-- Whether a player's body stands on a plate.
+local function onPlate(player: Player, plate: BasePart): boolean
+	local character = Bodies.living(player)
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not (root and root:IsA("BasePart")) then
+		return false
+	end
+	local at = plate.CFrame:PointToObjectSpace(root.Position)
+	return math.abs(at.X) <= plate.Size.X / 2 and math.abs(at.Z) <= plate.Size.Z / 2 and at.Y >= 0 and at.Y <= Config.PadHeight
+end
+
+local function lookAtPads()
+	local words = Config.Words
+	for _, pad in pads do
+		local settings = (Config.Modes :: any)[pad.mode]
+		local size: number = settings.Size
+		local standing, wanted = 0, 0
+		for key, plate in pad.plates do
+			local list = pad.on[key]
+			for index = #list, 1, -1 do
+				local player = list[index]
+				if not (inLobby(player) and not isWaiting(player) and onPlate(player, plate)) then
+					table.remove(list, index)
+					player:SetAttribute("Starts", nil)
+				end
+			end
+			for _, player in Players:GetPlayers() do
+				if #list < size and inLobby(player) and not isWaiting(player) and not table.find(list, player) and onPlate(player, plate) then
+					table.insert(list, player)
+				end
+			end
+			standing += #list
+			wanted += size
+		end
+		local text = if settings.Bot then words.PadBot else words.PadFree
+		if standing == wanted then
+			local since = pad.since or os.clock()
+			pad.since = since
+			local left = Config.PadSeconds - (os.clock() - since)
+			local starts = workspace:GetServerTimeNow() + left
+			for _, list in pad.on do
+				for _, player in list do
+					if player:GetAttribute("Starts") == nil then
+						player:SetAttribute("Starts", starts)
+					end
+				end
+			end
+			text = string.format(words.PadStarts, math.max(1, math.ceil(left)))
+			if left <= 0 then
+				local a, b = table.clone(pad.on.A), if pad.on.B then table.clone(pad.on.B) else {}
+				for _, list in pad.on do
+					table.clear(list)
+				end
+				pad.since = nil
+				start(a, b, pad.mode)
+				text = if isWaiting(a[1]) then words.PadNoArena else text
+			end
+		else
+			if pad.since then
+				for _, list in pad.on do
+					for _, player in list do
+						player:SetAttribute("Starts", nil)
+					end
+				end
+			end
+			pad.since = nil
+			if standing > 0 then
+				text = string.format(words.PadWaiting, standing, wanted)
+			end
+		end
+		if pad.status and pad.status.Text ~= text then
+			pad.status.Text = text
+		end
+	end
+end
+
+local function lookAtLines()
+	for _, mode in Config.Order do
+		local settings = (Config.Modes :: any)[mode]
+		local line = lines[mode]
+		for index = #line, 1, -1 do
+			if not inLobby(line[index]) and where[line[index]] ~= "watch" then
+				table.remove(line, index)
+			end
+		end
+		local need = if settings.Bot then settings.Size else settings.Size * 2
+		while #line >= need do
+			local a, b = {}, {}
+			for index = 1, need do
+				local player = table.remove(line, 1) :: Player
+				table.insert(if settings.Bot or index % 2 == 1 then a else b, player)
+			end
+			for _, side in { a, b } do
+				for _, player in side do
+					if where[player] == "watch" then
+						-- Matched while watching: back into a body first; the match gives them a new one.
+						where[player] = "lobby"
+						watched[player] = nil
+						Fights.watch(player, nil)
+						player:SetAttribute("Watch", nil)
+					end
+				end
+			end
+			start(a, b, mode)
+		end
+	end
+	-- Those who wait for an arena, the longest first.
+	local first = waiting[1]
+	if first then
+		local arena = pickArena(#first.a + #first.b)
+		if arena then
+			table.remove(waiting, 1)
+			start(first.a, first.b, first.mode)
+		end
+	end
+end
+
+-- A test: bots fight each other, match after match, for as long as it is asked for.
+local function botsLoop()
+	while botsOnly do
+		local arena = botsArena or pickArena(2)
+		if arena then
+			local a, b = Bot.new(BotConfig.Name .. " A"), Bot.new(BotConfig.Name .. " B")
+			local result = Rounds.play({ a = { a }, b = { b }, arena = arena, mode = "bot" })
+			unwatch(result.match)
+			a:Destroy()
+			b:Destroy()
+		else
+			task.wait(1)
+		end
+	end
+end
+
+local function watch(player: Player, what: unknown)
+	if not (inLobby(player) or where[player] == "watch") then
+		return
+	end
+	local all = Rounds.matches()
+	local now = watched[player]
+	local at = if now then table.find(all, now) else nil
+	local target: Rounds.Match? = nil
+	if typeof(what) == "number" then
+		for _, m in all do
+			if m.id == what then
+				target = m
+			end
+		end
+	elseif what == "next" or what == "previous" then
+		if #all > 0 then
+			local step = if what == "next" then 1 else -1
+			target = all[((at or (if step == 1 then 0 else 1)) - 1 + step) % #all + 1]
+		end
+	end
+	if not (target and target.site) or target == now then
+		return
+	end
+	-- In line they stay in line; a pad they stood on lets them go by itself.
+	where[player] = "watch"
+	watched[player] = target
+	player:SetAttribute("Starts", nil)
+	Fights.watch(player, target)
+	player:SetAttribute("Watch", target.id)
+	Bodies.take(player, target.site.focus)
+end
+
+local function leave(player: Player)
+	local at = where[player]
+	if at == "watch" then
+		unqueue(player)
+		toLobby(player)
+	elseif at == "lobby" then
+		unqueue(player)
+	elseif typeof(at) == "table" then
+		-- Given up: the match goes on without them, and is lost if nobody is left on their side.
+		Rounds.leave(player)
+		toLobby(player)
+	end
+end
+
+local function queue(player: Player, mode: unknown)
+	if typeof(mode) ~= "string" or not lines[mode] or town then
+		return
+	end
+	if not (inLobby(player) or where[player] == "watch") or isWaiting(player) then
+		return
+	end
+	unqueue(player)
+	table.insert(lines[mode], player)
+	if not (Config.Modes :: any)[mode].Bot then
+		player:SetAttribute("Queue", mode)
+	end
+end
+
+local function setSkill(player: Player, name: unknown)
+	if typeof(name) == "string" and table.find(Config.BotSkills, name) then
+		player:SetAttribute("BotSkill", name)
+	end
+end
+
+local function onAsk(player: Player, what: unknown, value: unknown)
+	local now = os.clock()
+	if now - (askedAt[player] or 0) < Config.AskInterval then
+		return
+	end
+	askedAt[player] = now
+	if what == "queue" then
+		queue(player, value)
+	elseif what == "leave" then
+		leave(player)
+	elseif what == "watch" then
+		watch(player, value)
+	elseif what == "skill" then
+		setSkill(player, value)
+	end
+end
+
+local function onPlayer(player: Player)
+	player:SetAttribute("BotSkill", Config.BotSkill)
+	player.CharacterAdded:Connect(function(character)
+		local humanoid = character:WaitForChild("Humanoid", 15)
+		if not (humanoid and humanoid:IsA("Humanoid")) then
+			return
+		end
+		humanoid.Died:Once(function()
+			-- In the lobby the dead come back by themselves. In a match the next round stands them up.
+			task.wait(CombatConfig.RespawnSeconds)
+			local at = where[player]
+			if player.Character == character and (at == "lobby" or at == "town") then
+				toLobby(player)
+			end
+		end)
+	end)
+	task.spawn(toLobby, player)
+end
+
+local function onLeft(player: Player)
+	unqueue(player)
+	for _, pad in pads do
+		for _, list in pad.on do
+			local at = table.find(list, player)
+			if at then
+				table.remove(list, at)
+			end
+		end
+	end
+	where[player] = nil
+	watched[player] = nil
+	askedAt[player] = nil
+end
+
+-- A test: everyone practises in the town, as the game was before it had a lobby: a body at the practice
+-- spawn, the town's dummies, and what is broken stands up again by itself. No match starts meanwhile.
+local function setTown(on: boolean)
+	if town == on then
+		return
+	end
+	town = on
+	Structure.setRebuild(if on then dev.RebuildSeconds else nil)
+	local spots = table.clone(rangeSpots)
+	if on and dev.Dummies then
+		table.move(dev.Dummies, 1, #dev.Dummies, #spots + 1, spots)
+	end
+	Dummies.start(spots)
+	for _, player in Players:GetPlayers() do
+		local at = where[player]
+		if at == "lobby" or at == "town" then
+			unqueue(player)
+			task.spawn(toLobby, player)
+		end
+	end
+end
+
+-- Reads the place the builder made: where bodies stand, the pads, the range.
+local function readPlace()
+	local place = workspace:FindFirstChild(Config.Place.Folder)
+	assert(place, `Workspace.{Config.Place.Folder} is not built (run build/13_build_lobby.luau)`)
+	folder = place
+	local spawn = place:FindFirstChild("Spawn")
+	lobbySpawn = if spawn and spawn:IsA("SpawnLocation") then spawn else nil
+	local node: Instance? = workspace
+	for _, name in dev.SpawnPath or {} do
+		node = node and node:FindFirstChild(name)
+	end
+	townSpawn = if node and node:IsA("SpawnLocation") then node else nil
+	for _, spot in (place:FindFirstChild("Spawns") :: Instance):GetChildren() do
+		if spot:IsA("BasePart") then
+			table.insert(spawns, spot.CFrame)
+		end
+	end
+	for _, spot in (place:FindFirstChild("Range") :: Instance):GetChildren() do
+		if spot:IsA("BasePart") then
+			table.insert(rangeSpots, {
+				At = spot.CFrame,
+				Armor = (spot:GetAttribute("Armor") :: string?) or "none",
+				Pace = spot:GetAttribute("Pace") :: number?,
+			})
+		end
+	end
+	for _, model in (place:FindFirstChild("Pads") :: Instance):GetChildren() do
+		local mode = model:GetAttribute("Mode") :: string?
+		if not (mode and (Config.Modes :: any)[mode]) then
+			continue
+		end
+		local pad: Pad = { mode = mode, plates = {}, on = {}, since = nil, status = nil }
+		for _, key in { "A", "B" } do
+			local plate = model:FindFirstChild(key)
+			if plate and plate:IsA("BasePart") then
+				pad.plates[key] = plate
+				pad.on[key] = {}
+			end
+		end
+		local status = model:FindFirstChild("Status", true)
+		pad.status = if status and status:IsA("TextLabel") then status else nil
+		if pad.plates.A then
+			table.insert(pads, pad)
+		end
+	end
+end
+
+-- A name over a head: the name, and under it whatever attributes say of the player (Profile/Profile sets
+-- "Level", "Rank" and "Streak").
+local function plate(player: Player, character: Model)
+	local head = character:WaitForChild("Head", 5)
+	if not (head and head:IsA("BasePart")) then
+		return
+	end
+	local how = Config.Plate
+	local gui = Instance.new("BillboardGui")
+	gui.Name = "Plate"
+	gui.Size = UDim2.fromOffset(how.Width, how.Height)
+	gui.StudsOffsetWorldSpace = Vector3.new(0, how.Above, 0)
+	gui.MaxDistance = how.Distance
+	gui.LightInfluence = 0
+	gui.PlayerToHideFrom = player
+	local function line(name: string, order: number, size: number, colour: Color3): TextLabel
+		local label = Instance.new("TextLabel")
+		label.Name = name
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.new(1, 0, 0, size + 6)
+		label.Position = UDim2.fromOffset(0, order)
+		label.Font = HudConfig.Font
+		label.TextSize = size
+		label.TextColor3 = colour
+		label.TextStrokeColor3 = HudConfig.Shade
+		label.TextStrokeTransparency = 0.2
+		label.Parent = gui
+		return label
+	end
+	local name = line("Name", 0, 22, HudConfig.Ink)
+	name.Text = player.DisplayName
+	local under = line("Under", 28, 16, HudConfig.Accent)
+	local function write()
+		local level, rank, streak = player:GetAttribute("Level"), player:GetAttribute("Rank"), player:GetAttribute("Streak")
+		local parts = {}
+		if level then
+			table.insert(parts, `LV {level}`)
+		end
+		if rank then
+			table.insert(parts, string.upper(tostring(rank)))
+		end
+		if typeof(streak) == "number" and streak >= 2 then
+			table.insert(parts, `{streak} IN A ROW`)
+		end
+		under.Text = table.concat(parts, "   ")
+	end
+	write()
+	local changed = player.AttributeChanged:Connect(write)
+	gui.Destroying:Once(function()
+		changed:Disconnect()
+	end)
+	gui.Adornee = head
+	gui.Parent = head
+end
+
+-- A hook for test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevLobby:Invoke(what, ...)
+--   "state"                       where every player is, the lines, who waits for an arena, the matches going on
+--   "duel", { a }, { b }, arena, mode   starts a match between those players now (arena and mode can be left out);
+--                                 a number for b is that many bots
+--   "calloff", id                 calls that match off
+--   "bots", on, arena             bots fight each other, match after match (in that arena, if one is given)
+--   "botduel", arena, skill, name   one match between two bots of that skill, in that arena (all can be left out)
+--   "town", on                    everyone practises in the town, as before there was a lobby
+--   "queue", player, mode  /  "leave", player  /  "watch", player, what  /  "skill", player, name
+--                                 as the Duel remote
+--   "arenas", { names }           the arenas matches are played in from now on
+--   "place", player, cframe       moves a player's body there (to step on a pad)
+--   "pads"                        each pad: its mode, where its plates are, who stands on them
+local function testHook()
+	local hook = Instance.new("BindableFunction")
+	hook.Name = "DevLobby"
+	hook.OnInvoke = function(what: string, first: any, second: any, third: any, fourth: any): any
+		if what == "state" then
+			local players, inLine, held, going = {}, {}, {}, {}
+			for _, player in Players:GetPlayers() do
+				local at = where[player]
+				players[player.Name] = if typeof(at) == "table" then at.id else at
+			end
+			for mode, line in lines do
+				inLine[mode] = #line
+			end
+			for _, each in waiting do
+				table.insert(held, each.mode)
+			end
+			for _, m in Rounds.matches() do
+				table.insert(going, { id = m.id, arena = m.arena, mode = m.mode, phase = m.phase, state = m.state })
+			end
+			return { players = players, lines = inLine, waiting = held, matches = going, town = town }
+		elseif what == "duel" then
+			local mode = fourth or "duel"
+			local b: { any } = if typeof(second) == "number" then {} else second
+			if typeof(second) == "number" then
+				for index = 1, second do
+					table.insert(b, Bot.new(`{BotConfig.Name} {index}`, (first[1] :: Player):GetAttribute("BotSkill") :: string?))
+				end
+			end
+			local arena = third or pickArena(#first + #b)
+			if arena then
+				play(first, b, mode, arena)
+			end
+			return arena
+		elseif what == "calloff" then
+			for _, m in Rounds.matches() do
+				if m.id == first then
+					Rounds.call(m)
+				end
+			end
+		elseif what == "bots" then
+			local was = botsOnly
+			botsOnly = first == true
+			botsArena = second
+			if botsOnly and not was then
+				task.spawn(botsLoop)
+			elseif was and not botsOnly then
+				for _, m in Rounds.matches() do
+					if Bot.is(m.started[1]) then
+						Rounds.call(m)
+					end
+				end
+			end
+		elseif what == "botduel" then
+			local arena = first or pickArena(2)
+			if arena then
+				local name = third or BotConfig.Name
+				play({ Bot.new(name .. " A", second) }, { Bot.new(name .. " B", second) }, "bot", arena)
+			end
+			return arena
+		elseif what == "town" then
+			setTown(first == true)
+		elseif what == "queue" then
+			queue(first, second)
+		elseif what == "leave" then
+			leave(first)
+		elseif what == "watch" then
+			watch(first, second)
+		elseif what == "skill" then
+			setSkill(first, second)
+		elseif what == "arenas" then
+			RoundConfig.Arenas = first
+		elseif what == "place" then
+			local character = (first :: Player).Character
+			if character then
+				character:PivotTo(second)
+			end
+		elseif what == "pads" then
+			local all = {}
+			for _, pad in pads do
+				local plates, on = {}, {}
+				for key, part in pad.plates do
+					plates[key] = part.CFrame
+					on[key] = #pad.on[key]
+				end
+				table.insert(all, { mode = pad.mode, plates = plates, on = on, status = if pad.status then pad.status.Text else nil })
+			end
+			return all
+		end
+		return nil
+	end
+	hook.Parent = DesertFps
+end
+
+function Lobby.start(how: Dev)
+	dev = how
+	readPlace()
+	if not Lobby.Plate then
+		Lobby.Plate = plate
+	end
+	for _, mode in Config.Order do
+		lines[mode] = {}
+	end
+	Structure.setRebuild(nil)
+	Dummies.start(rangeSpots)
+
+	local folderOfRemotes = Shared:WaitForChild("Remotes")
+	for _, name in { "Duel", "Summary" } do
+		local remote = Instance.new("RemoteEvent")
+		remote.Name = name
+		remote.Parent = folderOfRemotes
+		remotes[name] = remote
+	end
+	remotes.Duel.OnServerEvent:Connect(onAsk)
+
+	Rounds.start(how.TestHooks)
+	Players.PlayerAdded:Connect(onPlayer)
+	for _, player in Players:GetPlayers() do
+		onPlayer(player)
+	end
+	Players.PlayerRemoving:Connect(onLeft)
+	if how.TestHooks then
+		testHook()
+	end
+	task.spawn(function()
+		while true do
+			task.wait(Config.Tick)
+			if not town then
+				lookAtPads()
+				lookAtLines()
+			end
+		end
+	end)
+end
+
+return Lobby
+]=] },
+	{ path = { "ServerStorage", "DesertFps", "Lobby", "LobbyBuilder" }, class = "ModuleScript", source = [=[
+--!strict
+-- Builds the lobby: the camp outside the town gate. Studio, in edit mode.
+--   Workspace.Lobby.Lobby     the camp's kit pieces (assets/buildings/lobby.py), none of which break
+--   Workspace.Lobby.Spawns    where a body stands when it comes to the lobby
+--   Workspace.Lobby.Spawn     the SpawnLocation a new body is made on, before it is put on one of those
+--   Workspace.Lobby.Pads      a model for each pad: its plates "A" and "B", and a sign with its name and state
+--   Workspace.Lobby.Range     where the target dummies stand (attributes Armor, Pace)
+--   Workspace.Lobby.Board     the list of top players (Profile/Profile writes its rows)
+--   Workspace.Lobby.Edge      unseen walls round the camp: nobody walks off into the desert
+-- Lobby/Lobby reads all of it when the game starts.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local DesertFps = script.Parent.Parent
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+local Config = require(Shared.Lobby.LobbyConfig)
+local HudConfig = require(Shared.Client.HudConfig)
+local ProfileConfig = require(Shared.Profile.ProfileConfig)
+local BuildingBuilder = require(DesertFps.Buildings.BuildingBuilder)
+local BuildingConfig = require(DesertFps.Buildings.BuildingConfig)
+local BuildingData = require(DesertFps.Buildings.BuildingData)
+
+local LobbyBuilder = {}
+
+type Mark = { kind: string, pos: { number }, turn: number?, mode: string?, side: string?, size: { number }?, armor: string?, pace: number? }
+
+-- A plate's colour by its side, and how see-through it is.
+local PLATE = { A = Color3.fromRGB(72, 196, 186), B = Color3.fromRGB(232, 132, 76) }
+local PLATE_THICK = 0.25
+local EDGE = { Thickness = 2, Height = 60 }
+
+local function folder(name: string, parent: Instance): Folder
+	local made = Instance.new("Folder")
+	made.Name = name
+	made.Parent = parent
+	return made
+end
+
+local function part(name: string, size: Vector3, at: CFrame, parent: Instance): Part
+	local made = Instance.new("Part")
+	made.Name = name
+	made.Anchored = true
+	made.Size = size
+	made.CFrame = at
+	made.CanCollide = false
+	made.CanQuery = false
+	made.CanTouch = false
+	made.CastShadow = false
+	made.Transparency = 1
+	made.TopSurface = Enum.SurfaceType.Smooth
+	made.BottomSurface = Enum.SurfaceType.Smooth
+	made.Parent = parent
+	return made
+end
+
+local function words(parent: Instance, name: string, size: number, colour: Color3): TextLabel
+	local label = Instance.new("TextLabel")
+	label.Name = name
+	label.BackgroundTransparency = 1
+	label.Font = HudConfig.Font
+	label.TextSize = size
+	label.TextColor3 = colour
+	label.TextStrokeColor3 = HudConfig.Shade
+	label.TextStrokeTransparency = 0.15
+	label.Text = ""
+	label.Parent = parent
+	return label
+end
+
+-- Builds (or rebuilds) the lobby. Returns how many kit pieces it took.
+function LobbyBuilder.build(): number
+	local place = Config.Place
+	local old = workspace:FindFirstChild(place.Folder)
+	if old then
+		old:Destroy()
+	end
+	local data = BuildingData.lobby
+	assert(data, "no lobby recipe: run `python -m buildings.lobby` in assets/, then build/pack.py")
+	local origin: CFrame = place.Origin
+	local root = folder(place.Folder, workspace)
+	local _, counts = BuildingBuilder.build("lobby", origin, root, true)
+	local pieces = 0
+	for _, n in counts do
+		pieces += n
+	end
+
+	local function where(mark: Mark): CFrame
+		return origin * CFrame.new(mark.pos[1], mark.pos[3], -mark.pos[2]) * CFrame.Angles(0, math.rad(mark.turn or 0), 0)
+	end
+	local spawns, pads, range = folder("Spawns", root), folder("Pads", root), folder("Range", root)
+	local padOf: { [string]: Model } = {}
+	local function pad(mode: string): Model
+		local model = padOf[mode]
+		if not model then
+			model = Instance.new("Model")
+			model.Name = mode
+			model:SetAttribute("Mode", mode)
+			model.Parent = pads
+			padOf[mode] = model
+		end
+		return model
+	end
+	local middle = Vector3.zero
+	local count = 0
+	for _, mark: Mark in data.marks do
+		local at = where(mark)
+		if mark.kind == "spawn" then
+			part("Spot", Vector3.new(3, 0.2, 3), at, spawns)
+			middle += at.Position
+			count += 1
+		elseif mark.kind == "pad" and mark.mode and mark.side and mark.size then
+			local plate = part(mark.side, Vector3.new(mark.size[1], PLATE_THICK, mark.size[2]), at * CFrame.new(0, PLATE_THICK / 2, 0), pad(mark.mode))
+			plate.Material = Enum.Material.Neon
+			plate.Color = (PLATE :: any)[mark.side]
+			plate.Transparency = 0.55
+		elseif mark.kind == "sign" and mark.mode then
+			local settings = (Config.Modes :: any)[mark.mode]
+			local post = part("Sign", Vector3.one, at, pad(mark.mode))
+			local gui = Instance.new("BillboardGui")
+			gui.Name = "Sign"
+			gui.Size = UDim2.fromScale(14, 4.2)
+			gui.MaxDistance = 160
+			gui.LightInfluence = 0
+			gui.Adornee = post
+			local title = words(gui, "Title", 10, HudConfig.Ink)
+			title.Size = UDim2.fromScale(1, 0.6)
+			title.TextScaled = true
+			title.Text = settings.Title
+			local status = words(gui, "Status", 10, HudConfig.Accent)
+			status.Position = UDim2.fromScale(0, 0.62)
+			status.Size = UDim2.fromScale(1, 0.34)
+			status.TextScaled = true
+			status.Text = if settings.Bot then Config.Words.PadBot else Config.Words.PadFree
+			gui.Parent = post
+		elseif mark.kind == "dummy" then
+			local spot = part("Dummy", Vector3.new(2, 0.2, 2), at, range)
+			spot:SetAttribute("Armor", mark.armor or "none")
+			spot:SetAttribute("Pace", mark.pace)
+		elseif mark.kind == "board" and mark.size then
+			local board = part("Board", Vector3.new(mark.size[1], mark.size[2], 0.2), at, root)
+			board.Transparency = 0
+			board.Material = Enum.Material.SmoothPlastic
+			board.Color = HudConfig.Shade
+			board.CanCollide = true
+			local gui = Instance.new("SurfaceGui")
+			gui.Name = "Top"
+			gui.Face = Enum.NormalId.Front
+			gui.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+			gui.PixelsPerStud = 40
+			gui.LightInfluence = 0
+			local wide, high = mark.size[1] * 40, mark.size[2] * 40
+			local title = words(gui, "Title", 34, HudConfig.Accent)
+			title.Size = UDim2.fromOffset(wide, 44)
+			title.Position = UDim2.fromOffset(0, 8)
+			title.Text = Config.Words.Menu.Top
+			local rows = ProfileConfig.Top
+			local each = (high - 64) / rows
+			for index = 1, rows do
+				local row = words(gui, `Row{index}`, math.floor(each * 0.72), HudConfig.Ink)
+				row.Size = UDim2.fromOffset(wide - 40, each)
+				row.Position = UDim2.fromOffset(20, 56 + (index - 1) * each)
+				row.TextXAlignment = Enum.TextXAlignment.Left
+			end
+			gui.Parent = board
+		end
+	end
+
+	-- A new body is made on this, in the middle of the spots, and then put on one of them.
+	local spawn = Instance.new("SpawnLocation")
+	spawn.Name = "Spawn"
+	spawn.Anchored = true
+	spawn.Transparency = 1
+	spawn.CanCollide = false
+	spawn.CanQuery = false
+	spawn.Neutral = true
+	spawn.Duration = 0
+	spawn.Size = Vector3.new(6, 0.2, 6)
+	spawn.CFrame = CFrame.new(middle / math.max(count, 1)) * CFrame.new(0, 0.3, 0)
+	spawn.Parent = root
+
+	-- Unseen walls round the camp. Shots pass them; bodies do not.
+	local cell = BuildingConfig.Cell
+	local wide, deep = place.Columns * cell, place.Rows * cell
+	local edge = folder("Edge", root)
+	for _, side in { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } } do
+		local along = if side[1] == 0 then wide else deep
+		local size = if side[1] == 0
+			then Vector3.new(along + 2 * EDGE.Thickness, EDGE.Height, EDGE.Thickness)
+			else Vector3.new(EDGE.Thickness, EDGE.Height, along + 2 * EDGE.Thickness)
+		local at = origin
+			* CFrame.new(wide / 2 + side[1] * (wide / 2 + EDGE.Thickness / 2), EDGE.Height / 2 - 2, deep / 2 + side[2] * (deep / 2 + EDGE.Thickness / 2))
+		local wall = part("Edge", size, at, edge)
+		wall.CanCollide = true
+	end
+	return pieces
+end
+
+return LobbyBuilder
 ]=] },
 	{ path = { "ServerStorage", "DesertFps", "Map", "MapBuilder" }, class = "ModuleScript", source = [=[
 --!strict
@@ -9567,6 +11455,424 @@ local HttpService = game:GetService("HttpService")
 return HttpService:JSONDecode([=[
 {"zones":{"market":[{"name":"lane 1, A to B","from":"A","plan_s":14.45,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,13],[0,5,12],[0,6,11],[0,7,10],[0,8,9],[0,9,9],[0,10,9],[0,11,9],[0,12,9],[0,13,9],[0,14,9],[0,15,9],[0,16,9],[0,17,9],[0,18,9],[0,18,10],[0,19,11],[0,20,11],[0,21,11],[0,22,11],[0,23,11],[0,24,11],[0,25,12],[0,26,13]]},{"name":"lane 2, A to B","from":"A","plan_s":14.74,"path":[[0,1,14],[0,2,15],[0,3,15],[0,4,15],[0,5,15],[0,6,15],[0,7,15],[0,8,16],[0,8,17],[0,9,18],[0,10,18],[0,11,18],[0,12,18],[0,13,18],[0,14,18],[0,15,18],[0,16,18],[0,17,18],[0,18,18],[0,19,18],[0,20,17],[0,21,17],[0,22,17],[0,23,17],[0,24,17],[0,25,16],[0,26,15],[0,26,14]]},{"name":"lane 3, A to B","from":"A","plan_s":20.04,"path":[[0,1,14],[0,1,15],[0,1,16],[0,2,17],[0,3,17],[0,4,17],[0,5,17],[0,5,18],[0,5,19],[0,5,20],[0,5,21],[0,5,22],[0,5,23],[0,6,23],[0,7,23],[0,8,23],[0,9,23],[0,10,23],[0,11,23],[0,12,23],[0,13,23],[0,14,23],[0,15,23],[0,16,23],[0,17,23],[0,18,23],[0,19,23],[0,20,22],[0,21,22],[0,22,22],[0,23,21],[0,24,20],[0,25,19],[0,25,18],[0,25,17],[0,26,17],[0,26,16],[0,26,15],[0,26,14]]},{"name":"A to meet point","from":"A","plan_s":7.12,"path":[[0,1,14],[0,2,14],[0,3,14],[0,4,14],[0,5,14],[0,6,14],[0,7,15],[0,8,16],[0,8,17],[0,9,18],[0,10,18],[0,11,18],[0,12,18],[0,13,18]]},{"name":"B to meet point","from":"B","plan_s":7.33,"path":[[0,26,14],[0,25,14],[0,24,14],[0,23,14],[0,22,15],[0,21,16],[0,20,17],[0,19,18],[0,18,18],[0,17,18],[0,16,18],[0,15,18],[0,14,18],[0,13,18]]},{"name":"A up the ladder at row 3, col 18 (2-story roof)","from":"A","plan_s":5.0,"path":[[0,1,14],[0,1,15],[0,2,16],[0,3,17],[0,3,18],[2,2,18]]},{"name":"A up the ladder at row 10, col 3 (1-story roof)","from":"A","plan_s":9.23,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,13],[0,5,12],[0,6,11],[0,7,10],[0,7,9],[0,7,8],[0,7,7],[0,7,6],[0,8,5],[0,9,4],[0,10,3],[1,10,2]]},{"name":"B up the ladder at row 17, col 24 (1-story roof)","from":"B","plan_s":9.23,"path":[[0,26,14],[0,25,14],[0,24,14],[0,23,14],[0,22,15],[0,21,16],[0,20,17],[0,20,18],[0,20,19],[0,20,20],[0,20,21],[0,19,22],[0,18,23],[0,17,24],[1,17,25]]},{"name":"B up the ladder at row 24, col 9 (2-story roof)","from":"B","plan_s":5.0,"path":[[0,26,13],[0,26,12],[0,25,11],[0,24,10],[0,24,9],[2,23,9]]}],"teahouse":[{"name":"lane 1, A to B","from":"A","plan_s":13.74,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,11,6],[0,10,7],[0,10,8],[0,9,8],[0,9,9],[0,9,10],[0,9,11],[0,9,12],[0,9,13],[0,9,14],[0,9,15],[0,9,16],[0,10,17],[0,11,17],[0,11,18],[0,11,19],[0,11,20],[0,11,21],[0,11,22],[0,12,23],[0,13,24],[0,14,25]]},{"name":"lane 2, A to B","from":"A","plan_s":14.04,"path":[[0,13,2],[0,14,3],[0,14,4],[0,14,5],[0,15,6],[0,16,7],[0,16,8],[0,16,9],[0,16,10],[0,17,10],[0,18,11],[0,18,12],[0,18,13],[0,18,14],[0,18,15],[0,18,16],[0,18,17],[0,18,18],[0,18,19],[0,17,19],[0,17,20],[0,16,21],[0,16,22],[0,16,23],[0,16,24],[0,16,25],[0,15,25]]},{"name":"lane 3, A to B","from":"A","plan_s":23.56,"path":[[0,13,1],[0,14,1],[0,15,1],[0,16,1],[0,17,2],[0,18,3],[0,19,3],[0,20,4],[0,21,4],[0,22,5],[1,22,6],[1,22,7],[1,22,8],[1,22,9],[1,22,10],[1,22,11],[1,22,12],[1,22,13],[1,22,14],[1,22,15],[1,22,16],[1,22,17],[1,22,18],[1,22,19],[1,22,20],[1,22,21],[0,22,22],[0,21,22],[0,20,22],[0,20,21],[0,19,21],[0,18,21],[0,17,21],[0,16,21],[0,15,20],[0,14,20],[0,13,21],[0,13,22],[0,13,23],[0,12,24],[0,11,25],[0,12,26],[0,13,26],[0,14,26]]},{"name":"A to meet point","from":"A","plan_s":6.83,"path":[[0,13,2],[0,13,3],[0,13,4],[0,14,5],[0,15,6],[0,16,7],[0,16,8],[0,16,9],[0,16,10],[0,17,10],[0,18,11],[0,18,12],[0,18,13]]},{"name":"B to meet point","from":"B","plan_s":6.91,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,16,21],[0,17,20],[0,17,19],[0,18,19],[0,18,18],[0,18,17],[0,18,16],[0,18,15],[0,18,14],[0,18,13]]},{"name":"A up the stairs at row 5, col 4 (1-story roof)","from":"A","plan_s":6.51,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,11,6],[0,10,6],[0,9,6],[0,8,6],[0,7,6],[0,7,5],[0,6,5],[0,5,4],[1,5,3]]},{"name":"A up the stairs at row 5, col 5 (1-story roof)","from":"A","plan_s":6.31,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,11,6],[0,10,6],[0,9,6],[0,8,6],[0,7,6],[0,7,5],[0,6,5],[0,5,5],[1,5,6]]},{"name":"B up the stairs at row 5, col 22 (1-story roof)","from":"B","plan_s":5.72,"path":[[0,14,25],[0,13,25],[0,12,25],[0,11,25],[0,10,25],[0,9,25],[0,8,24],[0,7,23],[0,6,23],[0,5,22],[1,5,21]]},{"name":"B up the stairs at row 5, col 23 (1-story roof)","from":"B","plan_s":5.51,"path":[[0,14,25],[0,13,25],[0,12,25],[0,11,25],[0,10,25],[0,9,25],[0,8,24],[0,7,23],[0,6,23],[0,5,23],[1,5,24]]},{"name":"A up the stairs at row 22, col 4 (1-story roof)","from":"A","plan_s":5.51,"path":[[0,13,2],[0,14,2],[0,15,2],[0,16,2],[0,17,2],[0,18,2],[0,19,3],[0,20,4],[0,21,4],[0,22,4],[1,22,3]]},{"name":"A up the stairs at row 22, col 5 (1-story roof)","from":"A","plan_s":5.72,"path":[[0,13,2],[0,14,2],[0,15,2],[0,16,2],[0,17,2],[0,18,2],[0,19,3],[0,20,4],[0,21,4],[0,22,5],[1,22,6]]},{"name":"B up the stairs at row 22, col 22 (1-story roof)","from":"B","plan_s":6.31,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,16,21],[0,17,21],[0,18,21],[0,19,21],[0,20,21],[0,20,22],[0,21,22],[0,22,22],[1,22,21]]},{"name":"B up the stairs at row 22, col 23 (1-story roof)","from":"B","plan_s":6.51,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,16,21],[0,17,21],[0,18,21],[0,19,21],[0,20,21],[0,20,22],[0,21,22],[0,22,23],[1,22,24]]}],"courtyard":[{"name":"lane 1, A to B","from":"A","plan_s":14.36,"path":[[0,1,13],[0,2,12],[0,3,11],[0,4,11],[0,5,11],[0,6,11],[0,7,11],[0,8,11],[0,9,11],[0,10,11],[0,11,11],[0,12,11],[0,13,11],[0,14,11],[0,15,11],[0,16,11],[0,17,12],[0,18,12],[0,19,13],[0,20,13],[0,21,14],[0,22,15],[0,23,16],[0,24,16],[0,25,15],[0,26,14]]},{"name":"lane 2, A to B","from":"A","plan_s":24.45,"path":[[0,1,13],[0,1,12],[0,1,11],[0,1,10],[0,1,9],[0,1,8],[0,1,7],[0,2,6],[0,2,5],[0,3,4],[0,3,3],[0,4,3],[0,5,3],[0,6,3],[0,7,2],[0,8,1],[0,9,1],[0,10,1],[0,10,2],[0,10,3],[0,11,3],[0,12,3],[0,13,3],[0,14,3],[0,15,3],[0,16,3],[0,17,3],[0,18,3],[0,19,3],[0,20,3],[0,21,3],[0,21,2],[0,21,1],[0,22,1],[0,23,1],[0,23,2],[0,24,3],[0,24,4],[0,24,5],[0,25,6],[0,25,7],[0,25,8],[0,25,9],[0,25,10],[0,25,11],[0,26,12],[0,26,13]]},{"name":"lane 3, A to B","from":"A","plan_s":24.45,"path":[[0,1,14],[0,1,15],[0,1,16],[0,1,17],[0,1,18],[0,1,19],[0,1,20],[0,2,21],[0,3,22],[0,3,23],[0,3,24],[0,3,25],[0,4,26],[0,5,26],[0,6,26],[0,6,25],[0,6,24],[0,7,24],[0,8,24],[0,9,24],[0,10,24],[0,11,24],[0,12,24],[0,13,24],[0,14,24],[0,15,24],[0,16,24],[0,17,24],[0,17,25],[0,17,26],[0,18,26],[0,19,26],[0,20,26],[0,21,26],[0,22,26],[0,23,25],[0,24,24],[0,24,23],[0,24,22],[0,25,21],[0,25,20],[0,25,19],[0,25,18],[0,26,17],[0,26,16],[0,26,15],[0,26,14]]},{"name":"A to meet point","from":"A","plan_s":6.95,"path":[[0,1,13],[0,2,12],[0,3,11],[0,4,11],[0,5,12],[0,6,13],[0,7,13],[0,8,13],[0,9,14],[0,10,15],[0,11,16],[0,12,16]]},{"name":"B to meet point","from":"B","plan_s":7.41,"path":[[0,26,14],[0,25,15],[0,24,16],[0,23,16],[0,22,16],[0,21,16],[0,20,16],[0,19,16],[0,18,16],[0,17,16],[0,16,16],[0,15,16],[0,14,16],[0,13,16],[0,12,16]]},{"name":"A up the ladder at row 6, col 3 (1-story roof)","from":"A","plan_s":7.64,"path":[[0,1,13],[0,2,12],[0,3,11],[0,4,11],[0,5,11],[0,6,10],[0,6,9],[0,7,9],[0,8,9],[1,8,8],[1,8,7],[1,8,6],[1,7,5],[1,6,4]]},{"name":"A up the stairs at row 8, col 9 (1-story roof)","from":"A","plan_s":5.22,"path":[[0,1,13],[0,2,12],[0,3,11],[0,4,11],[0,5,11],[0,6,10],[0,6,9],[0,7,9],[0,8,9],[1,7,9]]},{"name":"B up the stairs at row 19, col 18 (1-story roof)","from":"B","plan_s":5.22,"path":[[0,26,14],[0,25,15],[0,24,16],[0,23,16],[0,22,16],[0,21,17],[0,21,18],[0,20,18],[0,19,18],[1,20,18]]},{"name":"B up the ladder at row 21, col 24 (1-story roof)","from":"B","plan_s":7.64,"path":[[0,26,14],[0,25,15],[0,24,16],[0,23,16],[0,22,16],[0,21,17],[0,21,18],[0,20,18],[0,19,18],[1,19,19],[1,19,20],[1,19,21],[1,20,22],[1,21,23]]}],"dyeworks":[{"name":"lane 1, A to B","from":"A","plan_s":11.91,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,12,6],[0,12,7],[0,12,8],[0,12,9],[0,12,10],[0,12,11],[0,12,12],[0,12,13],[0,12,14],[0,12,15],[0,12,16],[0,12,17],[0,12,18],[0,12,19],[0,12,20],[0,12,21],[0,12,22],[0,12,23],[0,13,24],[0,14,25]]},{"name":"lane 2, A to B","from":"A","plan_s":12.62,"path":[[0,13,2],[0,14,3],[0,14,4],[0,14,5],[0,14,6],[0,14,7],[0,14,8],[0,14,9],[0,15,10],[0,15,11],[0,15,12],[0,15,13],[0,15,14],[0,15,15],[0,15,16],[0,15,17],[0,16,18],[0,16,19],[0,16,20],[0,16,21],[0,16,22],[0,16,23],[0,16,24],[0,16,25],[0,15,25]]},{"name":"lane 3, A to B","from":"A","plan_s":14.54,"path":[[0,12,2],[0,11,2],[0,11,3],[0,11,4],[0,11,5],[0,10,6],[0,10,7],[0,9,8],[0,9,9],[0,9,10],[0,9,11],[0,9,12],[0,9,13],[0,9,14],[0,9,15],[0,9,16],[0,9,17],[0,9,18],[0,9,19],[0,9,20],[0,9,21],[0,9,22],[0,9,23],[0,10,24],[0,11,25],[0,12,26],[0,13,26],[0,14,26]]},{"name":"A to meet point","from":"A","plan_s":5.91,"path":[[0,13,2],[0,13,3],[0,13,4],[0,13,5],[0,13,6],[0,13,7],[0,13,8],[0,14,9],[0,15,10],[0,15,11],[0,15,12],[0,15,13]]},{"name":"B to meet point","from":"B","plan_s":6.0,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,15,21],[0,15,20],[0,15,19],[0,15,18],[0,15,17],[0,15,16],[0,15,15],[0,15,14],[0,15,13]]},{"name":"B up the stairs at row 2, col 19 (1-story roof)","from":"B","plan_s":8.03,"path":[[0,14,25],[0,13,25],[0,12,25],[0,11,25],[0,10,25],[0,9,25],[0,8,24],[0,7,23],[1,6,23],[1,5,23],[1,4,22],[1,3,21],[1,2,20]]},{"name":"B up the ladder at row 7, col 23 (1-story roof)","from":"B","plan_s":5.41,"path":[[0,14,25],[0,13,25],[0,12,25],[0,11,25],[0,10,25],[0,9,25],[0,8,24],[0,7,23],[1,6,23]]},{"name":"A up the stairs at row 10, col 5 (1-story roof)","from":"A","plan_s":2.81,"path":[[0,12,2],[0,12,3],[0,12,4],[0,11,5],[0,10,5],[1,9,5]]},{"name":"B up the stairs at row 17, col 22 (1-story roof)","from":"B","plan_s":2.81,"path":[[0,15,25],[0,15,24],[0,15,23],[0,16,22],[0,17,22],[1,18,22]]},{"name":"A up the ladder at row 20, col 4 (1-story roof)","from":"A","plan_s":5.41,"path":[[0,13,2],[0,14,2],[0,15,2],[0,16,2],[0,17,2],[0,18,2],[0,19,3],[0,20,4],[1,21,4]]},{"name":"A up the stairs at row 25, col 8 (1-story roof)","from":"A","plan_s":8.03,"path":[[0,13,2],[0,14,2],[0,15,2],[0,16,2],[0,17,2],[0,18,2],[0,19,3],[0,20,4],[1,21,4],[1,22,4],[1,23,5],[1,24,6],[1,25,7]]}],"cistern":[{"name":"lane 1, A to B","from":"A","plan_s":14.99,"path":[[0,1,13],[0,2,13],[0,3,12],[0,4,11],[0,5,11],[0,6,11],[0,7,10],[0,8,10],[0,9,9],[0,10,8],[0,11,7],[0,12,7],[0,13,7],[0,14,7],[0,15,7],[0,16,7],[0,17,8],[0,18,9],[0,19,9],[0,20,10],[0,21,11],[0,22,11],[0,23,11],[0,24,12],[0,25,12],[0,26,13]]},{"name":"lane 2, A to B","from":"A","plan_s":15.28,"path":[[0,1,14],[0,2,15],[0,3,15],[0,4,16],[0,5,16],[0,6,16],[0,7,17],[0,8,17],[0,9,18],[0,10,19],[0,11,20],[0,12,20],[0,13,20],[0,14,20],[0,15,20],[0,16,20],[0,17,19],[0,18,18],[0,19,18],[0,20,17],[0,21,16],[0,22,16],[0,23,16],[0,24,15],[0,25,15],[0,26,15],[0,26,14]]},{"name":"lane 3, A to B","from":"A","plan_s":20.33,"path":[[0,1,13],[0,1,12],[0,2,12],[0,3,12],[0,3,11],[0,3,10],[0,4,9],[0,5,8],[0,6,8],[0,7,7],[0,8,7],[0,9,6],[0,10,5],[0,11,5],[0,12,4],[0,13,4],[0,14,4],[0,15,4],[0,16,4],[0,17,5],[0,18,6],[0,19,6],[0,20,7],[0,21,8],[0,22,8],[0,23,8],[0,24,9],[0,24,10],[0,24,11],[0,24,12],[0,25,12],[0,26,12],[0,26,13]]},{"name":"A to meet point","from":"A","plan_s":7.24,"path":[[0,1,13],[0,2,13],[0,3,12],[0,4,11],[0,5,11],[0,6,11],[0,7,10],[0,8,10],[0,9,9],[0,10,8],[0,11,7],[0,12,7],[0,13,7]]},{"name":"B to meet point","from":"B","plan_s":7.74,"path":[[0,26,13],[0,25,13],[0,24,12],[0,23,11],[0,22,11],[0,21,11],[0,20,10],[0,19,10],[0,18,9],[0,17,8],[0,16,7],[0,15,7],[0,14,7],[0,13,7]]}],"gate":[{"name":"lane 1, A to B","from":"A","plan_s":16.33,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,13],[0,5,13],[0,6,13],[0,7,12],[0,8,11],[0,8,10],[0,9,10],[0,10,10],[0,10,11],[0,10,12],[0,11,12],[0,12,12],[0,13,12],[0,14,12],[0,15,12],[0,16,12],[0,17,12],[0,17,11],[0,17,10],[0,18,10],[0,19,10],[0,19,11],[0,20,11],[0,21,11],[0,22,11],[0,23,11],[0,24,11],[0,25,12],[0,26,13]]},{"name":"lane 2, A to B","from":"A","plan_s":16.62,"path":[[0,1,14],[0,2,15],[0,3,15],[0,4,15],[0,5,15],[0,6,15],[0,7,15],[0,8,16],[0,8,17],[0,9,17],[0,10,17],[0,10,16],[0,10,15],[0,11,15],[0,12,15],[0,13,15],[0,14,15],[0,15,15],[0,16,15],[0,17,15],[0,17,16],[0,17,17],[0,18,17],[0,19,17],[0,19,16],[0,20,16],[0,21,16],[0,22,16],[0,23,16],[0,24,16],[0,25,16],[0,26,15],[0,26,14]]},{"name":"lane 3, A to B","from":"A","plan_s":18.4,"path":[[0,1,13],[0,1,12],[0,2,11],[0,3,11],[0,4,11],[0,5,11],[0,6,10],[0,6,9],[0,7,8],[0,8,7],[0,9,6],[0,10,5],[0,11,4],[0,12,3],[0,13,3],[0,14,3],[0,15,3],[0,15,4],[0,16,5],[0,17,6],[0,18,6],[0,19,6],[0,20,6],[0,21,6],[0,22,7],[0,23,8],[0,24,8],[0,25,9],[0,26,10],[0,26,11],[0,26,12],[0,26,13]]},{"name":"A to meet point","from":"A","plan_s":7.91,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,13],[0,5,13],[0,6,13],[0,7,12],[0,8,11],[0,8,10],[0,9,10],[0,10,10],[0,10,11],[0,10,12],[0,11,12],[0,12,12],[0,13,12]]},{"name":"B to meet point","from":"B","plan_s":8.41,"path":[[0,26,13],[0,25,13],[0,24,13],[0,23,13],[0,22,13],[0,21,13],[0,20,12],[0,19,11],[0,19,10],[0,18,10],[0,17,10],[0,17,11],[0,17,12],[0,16,12],[0,15,12],[0,14,12],[0,13,12]]},{"name":"A up the ladder at row 6, col 22 (1-story roof)","from":"A","plan_s":6.53,"path":[[0,1,14],[0,1,15],[0,1,16],[0,2,17],[0,3,18],[0,4,19],[0,5,20],[0,6,21],[0,6,22],[1,5,22]]},{"name":"A up the stairs at row 12, col 6 (1-story roof)","from":"A","plan_s":7.84,"path":[[0,1,13],[0,2,13],[0,3,13],[0,4,12],[0,5,11],[0,6,10],[0,6,9],[0,7,9],[0,8,9],[0,9,9],[0,10,8],[0,11,7],[0,12,6],[1,13,6]]},{"name":"B up the stairs at row 15, col 21 (1-story roof)","from":"B","plan_s":7.84,"path":[[0,26,14],[0,25,14],[0,24,14],[0,23,15],[0,22,16],[0,21,17],[0,21,18],[0,20,18],[0,19,18],[0,18,18],[0,17,19],[0,16,20],[0,15,21],[1,14,21]]},{"name":"B up the ladder at row 21, col 5 (1-story roof)","from":"B","plan_s":6.53,"path":[[0,26,13],[0,26,12],[0,26,11],[0,25,10],[0,24,9],[0,23,8],[0,22,7],[0,21,6],[0,21,5],[1,20,5]]}],"rooftops":[{"name":"lane 1, A to B","from":"A","plan_s":11.91,"path":[[0,12,2],[0,12,3],[0,12,4],[0,12,5],[0,12,6],[0,12,7],[0,12,8],[0,12,9],[0,12,10],[0,12,11],[0,12,12],[0,12,13],[0,12,14],[0,12,15],[0,13,16],[0,14,17],[0,14,18],[0,14,19],[0,14,20],[0,14,21],[0,14,22],[0,14,23],[0,14,24],[0,14,25]]},{"name":"lane 2, A to B","from":"A","plan_s":20.21,"path":[[0,13,2],[0,14,2],[0,15,3],[0,16,4],[0,16,5],[0,17,5],[0,18,5],[0,19,5],[0,20,5],[0,21,5],[0,22,5],[1,22,6],[1,22,7],[1,22,8],[1,22,9],[1,22,10],[1,21,10],[1,20,10],[1,19,10],[1,18,10],[1,18,11],[1,18,12],[1,18,13],[1,18,14],[1,18,15],[1,18,16],[1,18,17],[1,18,18],[1,18,19],[1,18,20],[1,17,21],[0,17,22],[0,16,22],[0,16,23],[0,16,24],[0,16,25],[0,16,26],[0,15,26]]},{"name":"lane 3, A to B","from":"A","plan_s":19.97,"path":[[0,12,2],[0,11,2],[0,11,3],[0,11,4],[0,11,5],[0,10,5],[1,10,6],[1,10,7],[1,10,8],[1,10,9],[1,9,10],[1,9,11],[1,9,12],[1,9,13],[1,9,14],[1,9,15],[1,9,16],[1,9,17],[1,8,17],[1,7,17],[1,6,17],[1,5,17],[1,5,18],[1,5,19],[1,5,20],[1,5,21],[0,5,22],[0,6,22],[0,7,22],[0,8,22],[0,9,22],[0,10,22],[0,11,22],[0,11,23],[0,11,24],[0,11,25],[0,12,26],[0,13,26],[0,14,26]]},{"name":"A to meet point","from":"A","plan_s":5.91,"path":[[0,13,2],[0,13,3],[0,13,4],[0,13,5],[0,13,6],[0,13,7],[0,13,8],[0,13,9],[0,13,10],[0,14,11],[0,15,12],[0,15,13]]},{"name":"B to meet point","from":"B","plan_s":6.0,"path":[[0,15,25],[0,15,24],[0,15,23],[0,15,22],[0,15,21],[0,15,20],[0,15,19],[0,15,18],[0,15,17],[0,15,16],[0,15,15],[0,15,14],[0,15,13]]},{"name":"A up the ladder at row 2, col 5 (1-story roof)","from":"A","plan_s":7.22,"path":[[0,12,2],[0,12,3],[0,12,4],[0,11,5],[0,10,5],[1,10,4],[1,9,4],[1,8,4],[1,7,3],[1,6,3],[1,5,3],[1,4,3],[1,3,3],[1,2,4]]},{"name":"A up the ladder at row 2, col 5 (2-story roof)","from":"A","plan_s":8.79,"path":[[0,12,2],[0,12,3],[0,12,4],[0,11,5],[0,10,5],[0,9,5],[0,8,5],[0,7,5],[0,6,5],[0,5,5],[0,4,5],[0,3,5],[0,2,5],[2,2,6]]},{"name":"B up the ladder at row 5, col 22 (1-story roof)","from":"B","plan_s":6.91,"path":[[0,14,25],[0,13,25],[0,12,24],[0,11,23],[0,11,22],[0,10,22],[0,9,22],[0,8,22],[0,7,22],[0,6,22],[0,5,22],[1,5,21]]},{"name":"A up the stairs at row 10, col 5 (1-story roof)","from":"A","plan_s":2.81,"path":[[0,12,2],[0,12,3],[0,12,4],[0,11,5],[0,10,5],[1,10,4]]},{"name":"A up the ladder at row 13, col 12 (3-story roof)","from":"A","plan_s":8.67,"path":[[0,13,2],[0,13,3],[0,13,4],[0,13,5],[0,13,6],[0,13,7],[0,13,8],[0,13,9],[0,13,10],[0,13,11],[0,13,12],[3,13,13]]},{"name":"B up the ladder at row 14, col 15 (3-story roof)","from":"B","plan_s":8.67,"path":[[0,14,25],[0,14,24],[0,14,23],[0,14,22],[0,14,21],[0,14,20],[0,14,19],[0,14,18],[0,14,17],[0,14,16],[0,14,15],[3,14,14]]},{"name":"B up the stairs at row 17, col 22 (1-story roof)","from":"B","plan_s":2.81,"path":[[0,15,25],[0,15,24],[0,15,23],[0,16,22],[0,17,22],[1,17,21]]},{"name":"A up the ladder at row 22, col 5 (1-story roof)","from":"A","plan_s":6.91,"path":[[0,13,2],[0,14,2],[0,15,3],[0,16,4],[0,16,5],[0,17,5],[0,18,5],[0,19,5],[0,20,5],[0,21,5],[0,22,5],[1,22,4]]},{"name":"B up the ladder at row 25, col 22 (2-story roof)","from":"B","plan_s":8.79,"path":[[0,15,25],[0,15,24],[0,15,23],[0,16,22],[0,17,22],[0,18,22],[0,19,22],[0,20,22],[0,21,22],[0,22,22],[0,23,22],[0,24,22],[0,25,22],[2,25,21]]},{"name":"B up the ladder at row 25, col 22 (1-story roof)","from":"B","plan_s":7.22,"path":[[0,15,25],[0,15,24],[0,15,23],[0,16,22],[0,17,22],[1,17,23],[1,18,23],[1,19,23],[1,20,24],[1,21,24],[1,22,24],[1,23,24],[1,24,24],[1,25,23]]}]},"towns":{"town":{"teahouse":[{"name":"lane 1, A to B","from":"A","plan_s":18.83,"path":[[0,4,2],[0,3,2],[0,3,3],[0,3,4],[0,3,5],[0,3,6],[0,3,7],[0,3,8],[0,3,9],[0,3,10],[0,3,11],[0,2,12],[0,2,13],[0,2,14],[0,2,15],[0,2,16],[0,3,17],[0,3,18],[0,3,19],[0,3,20],[0,3,21],[0,3,22],[0,3,23],[0,3,24],[0,2,25],[0,2,26],[0,2,27],[0,2,28],[0,2,29],[0,2,30],[0,2,31],[0,2,32],[0,2,33],[0,2,34],[0,2,35],[0,2,36],[0,1,37]]},{"name":"lane 2, A to B","from":"A","plan_s":23.36,"path":[[0,5,2],[0,6,2],[0,6,3],[0,6,4],[0,6,5],[0,7,6],[0,8,7],[0,8,8],[0,8,9],[0,8,10],[0,8,11],[0,7,12],[0,6,12],[0,5,12],[0,5,13],[0,5,14],[0,6,15],[0,6,16],[0,6,17],[0,6,18],[0,6,19],[0,6,20],[0,6,21],[0,6,22],[0,6,23],[0,6,24],[0,7,25],[0,8,26],[0,8,27],[0,8,28],[0,8,29],[0,8,30],[0,8,31],[0,8,32],[0,7,32],[0,7,33],[0,7,34],[0,7,35],[0,6,36],[0,5,36],[0,4,37],[0,3,38],[0,2,38],[0,1,38]]},{"name":"lane 3, A to B","from":"A","plan_s":26.45,"path":[[0,5,2],[0,6,1],[0,7,1],[0,7,2],[0,8,2],[0,9,2],[0,10,2],[0,10,3],[0,10,4],[0,10,5],[0,10,6],[0,10,7],[0,10,8],[0,11,8],[0,11,9],[0,11,10],[0,11,11],[0,11,12],[0,11,13],[0,12,14],[0,12,15],[0,12,16],[0,12,17],[0,12,18],[0,12,19],[0,12,20],[0,12,21],[0,12,22],[0,11,23],[0,11,24],[0,11,25],[0,10,26],[0,9,26],[0,8,26],[0,7,26],[0,6,26],[0,6,27],[0,5,27],[0,4,27],[0,4,28],[0,4,29],[0,4,30],[0,4,31],[0,5,31],[0,5,32],[0,4,33],[0,3,33],[0,3,34],[0,2,35],[0,1,36],[0,1,37]]},{"name":"A to meet point","from":"A","plan_s":9.41,"path":[[0,4,2],[0,3,2],[0,3,3],[0,3,4],[0,3,5],[0,3,6],[0,3,7],[0,3,8],[0,3,9],[0,3,10],[0,3,11],[0,2,12],[0,2,13],[0,2,14],[0,2,15],[0,2,16],[0,3,17],[0,3,18],[0,3,19]]},{"name":"B to meet point","from":"B","plan_s":9.41,"path":[[0,1,37],[0,1,36],[0,1,35],[0,1,34],[0,2,33],[0,2,32],[0,2,31],[0,2,30],[0,2,29],[0,2,28],[0,2,27],[0,2,26],[0,2,25],[0,2,24],[0,2,23],[0,3,22],[0,3,21],[0,3,20],[0,3,19]]},{"name":"A up the ladder at row 7, col 5 (1-story roof)","from":"A","plan_s":3.99,"path":[[0,5,2],[0,6,2],[0,6,3],[0,6,4],[0,6,5],[0,7,5],[1,7,4]]},{"name":"B up the ladder at row 8, col 35 (1-story roof)","from":"B","plan_s":5.41,"path":[[0,1,37],[0,2,37],[0,3,37],[0,4,37],[0,5,37],[0,6,37],[0,7,36],[0,8,35],[1,8,34]]},{"name":"A up the stairs at row 10, col 20 (1-story roof)","from":"A","plan_s":12.22,"path":[[0,5,2],[0,6,2],[0,6,3],[0,6,4],[0,6,5],[0,7,6],[0,8,7],[0,8,8],[0,8,9],[0,8,10],[0,8,11],[0,8,12],[0,9,13],[0,10,13],[0,10,14],[0,10,15],[0,10,16],[0,10,17],[0,10,18],[0,10,19],[0,11,19],[0,11,20],[0,10,20],[1,9,20]]}],"cistern":[{"name":"lane 1, A to B","from":"A","plan_s":18.74,"path":[[0,38,2],[0,38,3],[0,38,4],[0,38,5],[0,38,6],[0,38,7],[0,38,8],[0,37,9],[0,36,10],[0,36,11],[0,36,12],[0,36,13],[0,36,14],[0,36,15],[0,36,16],[0,36,17],[0,35,18],[0,35,19],[0,35,20],[0,35,21],[0,35,22],[0,35,23],[0,35,24],[0,35,25],[0,35,26],[0,35,27],[0,35,28],[0,36,29],[0,36,30],[0,36,31],[0,36,32],[0,36,33],[0,36,34],[0,36,35],[0,37,36],[0,38,37]]},{"name":"lane 2, A to B","from":"A","plan_s":24.99,"path":[[0,38,1],[0,37,1],[0,36,2],[0,36,3],[0,36,4],[0,35,5],[0,35,6],[0,34,6],[0,33,6],[0,32,6],[0,32,7],[0,32,8],[0,32,9],[0,32,10],[0,32,11],[0,32,12],[0,33,13],[0,33,14],[0,33,15],[0,33,16],[0,33,17],[0,33,18],[0,33,19],[0,32,20],[0,32,21],[0,32,22],[0,33,23],[0,33,24],[0,33,25],[0,32,26],[0,31,27],[0,30,28],[0,30,29],[0,30,30],[0,31,31],[0,31,32],[0,31,33],[0,31,34],[0,31,35],[0,32,35],[0,33,36],[0,34,36],[0,35,37],[0,36,38],[0,37,38],[0,38,38]]},{"name":"lane 3, A to B","from":"A","plan_s":28.16,"path":[[0,38,1],[0,37,1],[0,36,1],[0,35,1],[0,34,1],[0,33,1],[0,32,2],[0,31,3],[0,31,4],[0,31,5],[0,30,5],[0,30,6],[0,30,7],[0,30,8],[0,29,8],[0,28,8],[0,28,9],[0,28,10],[0,28,11],[0,28,12],[0,28,13],[0,28,14],[0,28,15],[0,27,16],[0,26,17],[0,26,18],[0,26,19],[0,26,20],[0,26,21],[0,26,22],[0,26,23],[0,26,24],[0,26,25],[0,26,26],[0,26,27],[0,26,28],[0,27,29],[0,27,30],[0,27,31],[0,27,32],[0,27,33],[0,27,34],[0,27,35],[0,28,36],[0,29,37],[0,30,38],[0,31,38],[0,32,38],[0,33,38],[0,34,38],[0,35,38],[0,36,38],[0,37,38],[0,38,38]]},{"name":"A to meet point","from":"A","plan_s":9.12,"path":[[0,38,2],[0,38,3],[0,38,4],[0,38,5],[0,38,6],[0,38,7],[0,38,8],[0,37,9],[0,36,10],[0,36,11],[0,36,12],[0,36,13],[0,36,14],[0,36,15],[0,36,16],[0,36,17],[0,35,18],[0,35,19]]},{"name":"B to meet point","from":"B","plan_s":9.62,"path":[[0,38,37],[0,38,36],[0,38,35],[0,37,34],[0,36,33],[0,36,32],[0,36,31],[0,36,30],[0,36,29],[0,36,28],[0,36,27],[0,36,26],[0,35,25],[0,35,24],[0,35,23],[0,35,22],[0,35,21],[0,35,20],[0,35,19]]},{"name":"B up the ladder at row 31, col 32 (1-story roof)","from":"B","plan_s":6.91,"path":[[0,38,37],[0,37,37],[0,36,37],[0,35,37],[0,34,37],[0,33,37],[0,32,36],[0,31,35],[0,31,34],[0,31,33],[0,31,32],[1,30,32]]},{"name":"A up the stairs at row 34, col 11 (1-story roof)","from":"A","plan_s":7.22,"path":[[0,38,2],[0,38,3],[0,38,4],[0,38,5],[0,38,6],[0,38,7],[0,38,8],[0,37,9],[0,36,10],[0,36,11],[0,35,12],[0,34,12],[0,34,11],[1,34,10]]}],"courtyard":[{"name":"lane 1, A to B","from":"A","plan_s":18.33,"path":[[0,3,12],[0,4,12],[0,5,12],[0,6,12],[0,7,12],[0,8,12],[0,9,13],[0,10,13],[0,11,13],[0,12,13],[0,13,13],[0,14,13],[0,15,13],[0,16,13],[0,17,13],[0,18,13],[0,19,12],[0,20,12],[0,21,12],[0,22,12],[0,23,12],[0,24,12],[0,25,12],[0,26,12],[0,27,12],[0,28,12],[0,29,12],[0,30,13],[0,31,13],[0,32,13],[0,33,13],[0,34,13],[0,35,13],[0,36,12],[0,37,12],[0,38,12]]},{"name":"lane 2, A to B","from":"A","plan_s":22.54,"path":[[0,3,11],[0,4,10],[0,5,10],[0,6,10],[0,7,10],[0,8,10],[0,8,9],[0,8,8],[0,9,8],[0,10,8],[0,11,8],[0,11,9],[0,12,9],[0,13,9],[0,14,10],[0,15,10],[0,16,10],[0,17,10],[0,17,9],[0,18,9],[0,19,9],[0,20,9],[0,21,9],[0,22,9],[0,22,10],[0,23,10],[0,24,10],[0,25,10],[0,26,10],[0,27,10],[0,28,9],[0,28,8],[0,29,8],[0,30,8],[0,31,8],[0,32,8],[0,33,8],[0,34,8],[0,35,8],[0,35,9],[0,36,10],[0,36,11],[0,37,12],[0,38,12]]},{"name":"lane 3, A to B","from":"A","plan_s":29.24,"path":[[0,3,11],[0,3,10],[0,3,9],[0,3,8],[0,3,7],[0,3,6],[0,3,5],[0,3,4],[0,3,3],[0,3,2],[0,4,2],[0,5,2],[0,6,2],[0,7,2],[0,8,2],[0,9,2],[0,10,2],[0,11,2],[0,12,2],[0,13,2],[0,14,2],[0,15,1],[0,16,1],[0,17,1],[0,18,1],[0,19,1],[0,20,1],[0,21,2],[0,22,2],[0,23,2],[0,24,2],[0,25,2],[0,26,3],[0,27,4],[0,28,5],[0,29,5],[0,30,5],[0,31,5],[0,32,5],[0,32,6],[0,33,6],[0,34,6],[0,35,6],[0,36,6],[0,37,6],[0,38,6],[0,38,7],[0,38,8],[0,38,9],[0,38,10],[0,37,10],[0,36,10],[0,35,11],[0,35,12],[0,36,12],[0,37,12],[0,38,12]]},{"name":"A to meet point","from":"A","plan_s":8.91,"path":[[0,3,12],[0,4,12],[0,5,12],[0,6,12],[0,7,12],[0,8,12],[0,9,13],[0,10,13],[0,11,13],[0,12,13],[0,13,13],[0,14,13],[0,15,13],[0,16,13],[0,17,13],[0,18,13],[0,19,12],[0,20,12]]},{"name":"B to meet point","from":"B","plan_s":9.41,"path":[[0,38,12],[0,37,12],[0,36,12],[0,35,12],[0,34,12],[0,33,12],[0,32,13],[0,31,13],[0,30,13],[0,29,13],[0,28,12],[0,27,12],[0,26,12],[0,25,12],[0,24,12],[0,23,12],[0,22,12],[0,21,12],[0,20,12]]},{"name":"A up the ladder at row 7, col 5 (1-story roof)","from":"A","plan_s":6.49,"path":[[0,3,11],[0,3,10],[0,3,9],[0,3,8],[0,3,7],[0,3,6],[0,3,5],[0,4,5],[0,5,5],[0,6,5],[0,7,5],[1,7,4]]},{"name":"B up the stairs at row 34, col 11 (1-story roof)","from":"B","plan_s":3.1,"path":[[0,38,12],[0,37,12],[0,36,12],[0,35,12],[0,34,12],[0,34,11],[1,34,10]]}],"dyeworks":[{"name":"lane 1, A to B","from":"A","plan_s":19.04,"path":[[0,2,28],[0,3,27],[0,4,27],[0,5,27],[0,6,27],[0,6,26],[0,7,26],[0,8,26],[0,9,27],[0,10,27],[0,11,27],[0,12,27],[0,13,27],[0,14,27],[0,15,27],[0,16,27],[0,17,27],[0,18,27],[0,19,27],[0,20,27],[0,21,27],[0,22,26],[0,23,26],[0,24,26],[0,25,26],[0,26,26],[0,27,26],[0,28,26],[0,29,27],[0,30,27],[0,31,27],[0,32,27],[0,33,27],[0,34,27],[0,35,27],[0,36,27],[0,37,28]]},{"name":"lane 2, A to B","from":"A","plan_s":23.45,"path":[[0,2,29],[0,2,30],[0,2,31],[0,2,32],[0,3,32],[0,4,32],[0,5,32],[0,6,32],[0,7,32],[0,8,32],[0,9,32],[0,10,32],[0,10,33],[0,11,33],[0,12,33],[0,12,34],[0,13,35],[0,14,36],[0,15,36],[0,16,36],[0,17,36],[0,18,37],[0,19,37],[0,20,37],[0,21,37],[0,22,37],[0,23,37],[0,24,37],[0,25,37],[0,26,36],[0,27,36],[0,28,36],[0,29,36],[0,30,36],[0,31,36],[0,32,36],[0,33,35],[0,33,34],[0,34,34],[0,35,33],[0,35,32],[0,36,31],[0,36,30],[0,37,30],[0,37,29]]},{"name":"lane 3, A to B","from":"A","plan_s":27.04,"path":[[0,2,28],[0,1,27],[0,1,26],[0,2,25],[0,3,25],[0,4,25],[0,5,25],[0,6,25],[0,7,25],[0,8,25],[0,8,26],[0,8,27],[0,8,28],[0,8,29],[0,8,30],[0,9,30],[0,10,30],[0,11,30],[0,12,30],[0,13,30],[0,14,30],[0,15,30],[0,16,30],[0,17,31],[0,17,32],[0,18,32],[0,19,32],[0,20,32],[0,21,32],[0,22,32],[0,23,32],[0,24,32],[0,25,32],[0,26,32],[0,27,31],[0,27,30],[0,27,29],[0,27,28],[0,27,27],[0,27,26],[0,28,25],[0,29,25],[0,30,25],[0,31,25],[0,32,25],[0,33,25],[0,34,25],[0,35,25],[0,36,25],[0,37,25],[0,37,26],[0,37,27],[0,37,28]]},{"name":"A to meet point","from":"A","plan_s":9.41,"path":[[0,2,28],[0,3,27],[0,4,27],[0,5,27],[0,6,27],[0,6,26],[0,7,26],[0,8,26],[0,9,26],[0,10,26],[0,11,26],[0,12,25],[0,13,25],[0,14,25],[0,15,25],[0,16,25],[0,17,25],[0,18,25],[0,19,25]]},{"name":"B to meet point","from":"B","plan_s":9.62,"path":[[0,37,28],[0,36,28],[0,35,28],[0,34,27],[0,33,27],[0,32,27],[0,31,27],[0,30,27],[0,29,27],[0,28,27],[0,27,27],[0,26,27],[0,25,27],[0,24,26],[0,23,26],[0,22,26],[0,21,26],[0,20,26],[0,19,25]]},{"name":"A up the ladder at row 8, col 35 (1-story roof)","from":"A","plan_s":7.49,"path":[[0,2,29],[0,2,30],[0,2,31],[0,2,32],[0,3,32],[0,4,32],[0,5,32],[0,6,32],[0,7,32],[0,7,33],[0,7,34],[0,7,35],[0,8,35],[1,8,34]]},{"name":"B up the ladder at row 31, col 32 (1-story roof)","from":"B","plan_s":7.61,"path":[[0,37,28],[0,36,28],[0,35,28],[0,34,27],[0,33,27],[0,32,27],[0,31,27],[0,30,28],[0,30,29],[0,30,30],[0,31,31],[0,31,32],[1,30,32]]}],"market":[{"name":"lane 1, A to B","from":"A","plan_s":19.16,"path":[[0,21,2],[0,21,3],[0,22,4],[0,22,5],[0,22,6],[0,22,7],[0,22,8],[0,22,9],[0,22,10],[0,22,11],[0,22,12],[0,22,13],[0,21,14],[0,21,15],[0,21,16],[0,21,17],[0,21,18],[0,21,19],[0,22,20],[0,22,21],[0,23,21],[0,24,22],[0,24,23],[0,25,24],[0,25,25],[0,25,26],[0,25,27],[0,26,28],[0,27,29],[0,27,30],[0,27,31],[0,27,32],[0,27,33],[0,27,34],[0,27,35],[0,26,36]]},{"name":"lane 2, A to B","from":"A","plan_s":26.99,"path":[[0,20,2],[0,19,2],[0,18,2],[0,17,1],[0,16,1],[0,15,1],[0,14,2],[0,14,3],[0,13,4],[0,13,5],[0,13,6],[0,13,7],[0,13,8],[0,13,9],[0,13,10],[0,13,11],[0,13,12],[0,13,13],[0,13,14],[0,13,15],[0,13,16],[0,13,17],[0,13,18],[0,12,19],[0,12,20],[0,12,21],[0,12,22],[0,13,23],[0,13,24],[0,14,25],[0,14,26],[0,15,27],[0,16,28],[0,17,29],[0,18,29],[0,18,30],[0,18,31],[0,19,31],[0,20,31],[0,21,31],[0,22,32],[0,22,33],[0,23,34],[0,24,34],[0,24,35],[0,24,36],[0,24,37],[0,25,38],[0,26,38],[0,26,37]]},{"name":"lane 3, A to B","from":"A","plan_s":29.33,"path":[[0,21,2],[0,22,2],[0,23,2],[0,24,2],[0,24,3],[0,24,4],[0,24,5],[0,24,6],[0,24,7],[0,24,8],[0,24,9],[0,24,10],[0,24,11],[0,24,12],[0,24,13],[0,24,14],[0,23,14],[0,22,14],[0,21,14],[0,20,14],[0,19,14],[0,18,15],[0,18,16],[0,18,17],[0,18,18],[0,17,18],[0,17,19],[0,17,20],[0,17,21],[0,17,22],[0,17,23],[0,17,24],[0,16,25],[0,16,26],[0,16,27],[0,15,28],[0,14,29],[0,14,30],[0,15,30],[0,15,31],[0,15,32],[0,15,33],[0,16,33],[0,17,33],[0,18,33],[0,19,33],[0,20,33],[0,21,33],[0,22,33],[0,22,32],[0,23,32],[0,24,32],[0,25,32],[0,25,33],[0,26,33],[0,26,34],[0,26,35],[0,26,36]]},{"name":"A to meet point","from":"A","plan_s":9.62,"path":[[0,21,2],[0,21,3],[0,22,4],[0,22,5],[0,22,6],[0,22,7],[0,22,8],[0,22,9],[0,22,10],[0,22,11],[0,22,12],[0,22,13],[0,21,14],[0,21,15],[0,21,16],[0,21,17],[0,21,18],[0,21,19],[0,22,20]]},{"name":"B to meet point","from":"B","plan_s":9.54,"path":[[0,26,36],[0,26,35],[0,26,34],[0,26,33],[0,26,32],[0,27,31],[0,27,30],[0,27,29],[0,26,28],[0,26,27],[0,26,26],[0,26,25],[0,25,24],[0,24,23],[0,24,22],[0,23,21],[0,22,21],[0,22,20]]},{"name":"A up the stairs at row 15, col 16 (1-story roof)","from":"A","plan_s":11.43,"path":[[0,21,2],[0,21,3],[0,22,4],[0,22,5],[0,22,6],[0,22,7],[0,22,8],[0,22,9],[0,22,10],[0,22,11],[0,21,12],[0,20,12],[0,19,12],[0,18,12],[0,17,13],[0,16,14],[0,16,15],[0,16,16],[0,16,17],[0,15,17],[0,15,16],[1,15,15]]}]}}}]=]) :: any
 ]==] },
+	{ path = { "ServerStorage", "DesertFps", "Profile", "Profile" }, class = "ModuleScript", source = [=[
+--!strict
+-- A player's record. Server only: it is read when they join, changed by every match they play, and saved.
+--
+-- What is kept (ProfileConfig says what each is worth):
+--   wins, losses, draws, kills, deaths   in matches against people
+--   streak, best     matches against people won in a row now, and the most ever
+--   rating           moved by every match against people; where a rank comes from (Profile/Progress)
+--   xp               experience, from every match; where a level comes from
+--   botWins, botLosses   matches against a bot
+-- A record that could not be read is never written: the player has a fresh one for the visit, and is told
+-- (`saved` false). A match that was called off changes nothing. Someone who leaves a match against people
+-- before it is over has lost it, there and then.
+--
+-- Everyone can read of a player: the attributes "Level", "Rank", "Rating", "Streak" and "Wins", and the
+-- leaderstats Roblox lists. A player is sent their own whole record with the Profile remote. The top
+-- players are ReplicatedStorage.DesertFps.Top's attribute "List": JSON, [{ name, rating }], best first.
+
+local DataStoreService = game:GetService("DataStoreService")
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+local Config = require(Shared.Profile.ProfileConfig)
+local LobbyConfig = require(Shared.Lobby.LobbyConfig)
+local Progress = require(Shared.Profile.Progress)
+local DesertFps = script.Parent.Parent
+local Bot = require(DesertFps.Bot.Bot)
+local Lobby = require(DesertFps.Lobby.Lobby)
+local Rounds = require(DesertFps.Rounds.Rounds)
+
+local Profile = {}
+
+type Record = { [string]: number }
+type Entry = { record: Record, loaded: boolean, dirty: boolean }
+
+local KEPT = { "wins", "losses", "draws", "kills", "deaths", "streak", "best", "rating", "xp", "botWins", "botLosses" }
+local LISTED = { "Wins", "Streak", "Rating" }
+
+local entries: { [Player]: Entry } = {}
+-- The rating of someone who went from a match before it was over, for working out what the others won.
+local leftWith: { [any]: { [any]: number } } = setmetatable({}, { __mode = "k" }) :: any
+local store: DataStore? = nil
+local board: OrderedDataStore? = nil
+local remote: RemoteEvent
+local top: Configuration
+local names: { [number]: string } = {}
+
+local function fresh(): Record
+	local record: Record = {}
+	for _, name in KEPT do
+		record[name] = 0
+	end
+	record.rating = Config.Rating
+	return record
+end
+
+local function key(player: Player): string
+	return "u_" .. player.UserId
+end
+
+-- Tries something that reaches a data store a few times. Returns whether it worked, and what it gave.
+local function attempt<T>(what: () -> T): (boolean, T?)
+	for try = 1, Config.Tries do
+		local ok, got = pcall(what)
+		if ok then
+			return true, got
+		elseif try < Config.Tries then
+			task.wait(Config.TryGap)
+		else
+			warn(`Profile: a data store did not answer ({got})`)
+		end
+	end
+	if RunService:IsStudio() then
+		-- A Studio that may not reach the stores is not asked again: nothing is saved in this test.
+		store, board = nil, nil
+	end
+	return false, nil
+end
+
+-- Shows a player's record to everyone and sends it to them.
+local function publish(player: Player)
+	local entry = entries[player]
+	if not entry then
+		return
+	end
+	local record = entry.record
+	local level = Progress.level(record.xp)
+	player:SetAttribute("Level", level)
+	player:SetAttribute("Rank", Progress.rank(record.rating))
+	player:SetAttribute("Rating", record.rating)
+	player:SetAttribute("Streak", record.streak)
+	player:SetAttribute("Wins", record.wins)
+	local stats = player:FindFirstChild("leaderstats")
+	if stats then
+		for _, name in LISTED do
+			local value = stats:FindFirstChild(name)
+			if value and value:IsA("IntValue") then
+				value.Value = record[string.lower(name)]
+			end
+		end
+	end
+	local told: { [string]: any } = table.clone(record)
+	told.saved = entry.loaded
+	remote:FireClient(player, told)
+end
+
+local function save(player: Player)
+	local entry = entries[player]
+	local records = store
+	if not (entry and entry.loaded and entry.dirty and records) then
+		return
+	end
+	entry.dirty = false
+	local record = table.clone(entry.record)
+	local ok = attempt(function()
+		records:SetAsync(key(player), record, { player.UserId })
+		return true
+	end)
+	if not ok then
+		entry.dirty = true
+		return
+	end
+	local ratings = board
+	if ratings and record.wins + record.losses + record.draws > 0 then
+		attempt(function()
+			ratings:SetAsync(tostring(player.UserId), math.max(0, math.round(record.rating)))
+			return true
+		end)
+	end
+end
+
+local readTop: () -> ()
+
+local function load(player: Player)
+	local entry: Entry = { record = fresh(), loaded = false, dirty = false }
+	local records = store
+	if records then
+		local ok, got = attempt(function()
+			return records:GetAsync(key(player))
+		end)
+		if ok then
+			entry.loaded = true
+			if typeof(got) == "table" then
+				for _, name in KEPT do
+					local value = (got :: any)[name]
+					if typeof(value) == "number" and value == value then
+						entry.record[name] = value
+					end
+				end
+			end
+		end
+	end
+	if player.Parent ~= Players then
+		return
+	end
+	entries[player] = entry
+
+	local stats = Instance.new("Folder")
+	stats.Name = "leaderstats"
+	for _, name in LISTED do
+		local value = Instance.new("IntValue")
+		value.Name = name
+		value.Parent = stats
+	end
+	stats.Parent = player
+	publish(player)
+	if top:GetAttribute("List") == "[]" then
+		task.spawn(readTop) -- nobody was listed yet: with no store to read, those here are
+	end
+end
+
+-- A side's rating: the mean of its players'. A bot has none.
+local function sideRating(m: any, side: string): number
+	local total, count = 0, 0
+	for _, who in m.started do
+		if m.sides[who] == side and not Bot.is(who) then
+			local entry = entries[who]
+			local gone = leftWith[m] and leftWith[m][who]
+			total += gone or (if entry then entry.record.rating else Config.Rating)
+			count += 1
+		end
+	end
+	return if count > 0 then total / count else Config.Rating
+end
+
+local function withBot(m: any): boolean
+	for _, who in m.started do
+		if Bot.is(who) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Writes one player's part of a match into their record. `score`: 1 won, 0 lost, 0.5 neither. `ended`: the
+-- match was played out. `mine` and `theirs` are the ratings of the two sides. Returns what it did, for
+-- their summary.
+local function count(player: Player, m: any, score: number, ended: boolean, mine: number, theirs: number): { [string]: any }
+	local entry = entries[player]
+	if not entry then
+		return {}
+	end
+	local record = entry.record
+	local bots = withBot(m)
+	local worth = if bots then Config.Xp.Bot else 1
+	local levelBefore = Progress.level(record.xp)
+	local ratingBefore = record.rating
+
+	local xp = (m.wonRounds[player] or 0) * Config.Xp.Round + (m.kills[player] or 0) * Config.Xp.Kill
+	if ended then
+		xp += if score == 1 then Config.Xp.Win elseif score == 0 then Config.Xp.Loss else Config.Xp.Draw
+	end
+	xp = math.round(xp * worth)
+	record.xp += xp
+
+	if bots then
+		if score == 1 then
+			record.botWins += 1
+		elseif score == 0 then
+			record.botLosses += 1
+		end
+	else
+		record.kills += m.kills[player] or 0
+		record.deaths += m.deaths[player] or 0
+		record.rating += Progress.moved(mine, theirs, score)
+		if score == 1 then
+			record.wins += 1
+			record.streak += 1
+			record.best = math.max(record.best, record.streak)
+		elseif score == 0 then
+			record.losses += 1
+			record.streak = 0
+		else
+			record.draws += 1
+		end
+	end
+	entry.dirty = true
+	publish(player)
+	return {
+		ranked = not bots,
+		rating = if bots then nil else { ratingBefore, record.rating },
+		xp = xp,
+		level = { levelBefore, (Progress.level(record.xp)) },
+		streak = record.streak,
+	}
+end
+
+-- A match is over (Lobby.Summarise): everyone still in it has it written into their record.
+local function record(result: Rounds.Result): { [Player]: { [string]: any } }
+	local m = result.match
+	local told: { [Player]: { [string]: any } } = {}
+	if result.reason == "called" then
+		return told
+	end
+	-- Ratings move by what they were when the match ended, whoever is counted first.
+	local changes: { [Player]: number } = {}
+	for _, who in m.started do
+		if not Bot.is(who) and not m.quit[who] and entries[who] then
+			changes[who] = if result.winner == nil then 0.5 elseif result.winner == m.sides[who] then 1 else 0
+		end
+	end
+	local sides = { A = sideRating(m, "A"), B = sideRating(m, "B") }
+	for who, score in changes do
+		local side = m.sides[who]
+		told[who] = count(who, m, score, true, sides[side], sides[if side == "A" then "B" else "A"])
+	end
+	return told
+end
+
+-- Someone went from a match that is not over (Rounds.Left): against people, they have lost it.
+local function quit(who: any, m: any)
+	if Bot.is(who) or not entries[who] then
+		return
+	end
+	local side = m.sides[who]
+	local mine, theirs = sideRating(m, side), sideRating(m, if side == "A" then "B" else "A")
+	leftWith[m] = leftWith[m] or {}
+	leftWith[m][who] = entries[who].record.rating
+	if not withBot(m) then
+		count(who, m, 0, false, mine, theirs)
+	end
+end
+
+-- Reads the top players and shows them. With no store to read, the best of those here.
+function readTop()
+	local rows: { { name: string, rating: number } } = {}
+	local ratings = board
+	if ratings then
+		local ok, pages = attempt(function()
+			return ratings:GetSortedAsync(false, Config.Top)
+		end)
+		if ok and pages then
+			for _, each in (pages :: DataStorePages):GetCurrentPage() do
+				local id = tonumber(each.key)
+				if id then
+					if not names[id] then
+						local found, name = pcall(Players.GetNameFromUserIdAsync, Players, id)
+						names[id] = if found then name else `Player {id}`
+					end
+					table.insert(rows, { name = names[id], rating = each.value })
+				end
+			end
+		end
+	end
+	if #rows == 0 then
+		for player, entry in entries do
+			table.insert(rows, { name = player.DisplayName, rating = entry.record.rating })
+		end
+		table.sort(rows, function(a, b)
+			return a.rating > b.rating
+		end)
+		while #rows > Config.Top do
+			table.remove(rows)
+		end
+	end
+	top:SetAttribute("List", HttpService:JSONEncode(rows))
+	-- The board in the lobby (Lobby/LobbyBuilder) reads the same.
+	local place = workspace:FindFirstChild(LobbyConfig.Place.Folder)
+	local written = place and place:FindFirstChild("Top", true)
+	if written then
+		for index = 1, Config.Top do
+			local label = written:FindFirstChild(`Row{index}`)
+			local row = rows[index]
+			if label and label:IsA("TextLabel") then
+				label.Text = if row then `{index}   {row.name}   {row.rating}   {string.upper(Progress.rank(row.rating))}` else ""
+			end
+		end
+	end
+end
+
+-- For test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevProfile:Invoke(what, ...)
+--   "state", player          their record, and whether it was read from the store
+--   "set", player, values    writes those numbers into their record
+--   "save", player           saves it now; returns whether there is a store to save to
+--   "top"                    reads the top players again; returns the list as it is shown
+function Profile.testHook()
+	local hook = Instance.new("BindableFunction")
+	hook.Name = "DevProfile"
+	hook.OnInvoke = function(what: string, player: Player?, values: any): any
+		local entry = player and entries[player]
+		if what == "state" and entry then
+			return { record = table.clone(entry.record), loaded = entry.loaded, store = store ~= nil }
+		elseif what == "set" and entry and player then
+			for name, value in values do
+				entry.record[name] = value
+			end
+			entry.dirty = true
+			publish(player)
+		elseif what == "save" and player then
+			save(player)
+			return store ~= nil
+		elseif what == "top" then
+			readTop()
+			return top:GetAttribute("List")
+		end
+		return nil
+	end
+	hook.Parent = DesertFps
+end
+
+function Profile.start()
+	remote = Instance.new("RemoteEvent")
+	remote.Name = "Profile"
+	remote.Parent = Shared:WaitForChild("Remotes")
+	top = Instance.new("Configuration")
+	top.Name = "Top"
+	top:SetAttribute("List", "[]")
+	top.Parent = Shared
+
+	-- A place that is not published, or a Studio that may not reach the stores, has none: nothing is saved.
+	local suffix = if RunService:IsStudio() then Config.StudioSuffix else ""
+	local hasStore, records = pcall(DataStoreService.GetDataStore, DataStoreService, Config.Store .. suffix)
+	local hasBoard, ratings = pcall(DataStoreService.GetOrderedDataStore, DataStoreService, Config.Board .. suffix)
+	if hasStore and hasBoard then
+		store, board = records, ratings
+	else
+		warn("Profile: no data store, nothing will be saved")
+	end
+
+	Lobby.Summarise = record
+	table.insert(Rounds.Left, quit)
+
+	Players.PlayerAdded:Connect(load)
+	for _, player in Players:GetPlayers() do
+		task.spawn(load, player)
+	end
+	Players.PlayerRemoving:Connect(function(player)
+		Rounds.leave(player) -- a match they are leaving is lost before the record is saved
+		save(player)
+		entries[player] = nil
+	end)
+	game:BindToClose(function()
+		for player in entries do
+			task.spawn(save, player)
+		end
+		task.wait(if RunService:IsStudio() then 0 else 3)
+	end)
+	task.spawn(function()
+		while true do
+			task.wait(Config.Autosave)
+			for player in entries do
+				task.spawn(save, player)
+			end
+		end
+	end)
+	task.spawn(function()
+		while true do
+			readTop()
+			task.wait(Config.TopEvery)
+		end
+	end)
+end
+
+return Profile
+]=] },
 	{ path = { "ServerStorage", "DesertFps", "Rounds", "Arena" }, class = "ModuleScript", source = [=[
 --!strict
 -- The part of town a round is fought in. Server only.
@@ -9574,6 +11880,7 @@ return HttpService:JSONDecode([=[
 -- cells each side spawns on, and the street cells just outside it where a way out is closed. Closing one
 -- stands an unseen wall along every side that does not lie on the town wall, and a see-through curtain
 -- where a street crosses that line (RoundConfig.Barrier).
+-- Arenas that do not overlap can be closed at the same time, each for a match of its own.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
@@ -9594,12 +11901,16 @@ export type Site = {
 	-- Where someone with no body watches from, and a part in the middle to load the town round.
 	view: CFrame,
 	focus: BasePart,
+	-- Whether a place is inside it (on the ground or above it).
+	holds: (at: Vector3) -> boolean,
+	-- Its walls and curtains.
+	folder: Folder,
 }
 
 type Plan = { name: string, rect: { number }, spawn_a: { { number } }, spawn_b: { { number } }, barriers: { { number } } }
 
 local folder: Folder? = nil
-local closed: Site? = nil
+local closed: { [string]: Site } = {}
 
 local function plan(key: string): Plan
 	local found = PlanData.towns.town.arenas[key]
@@ -9646,29 +11957,63 @@ local function openSides(rect: { number }, size: number): { { row: number?, colu
 	return sides
 end
 
--- Opens the town again: nothing is closed.
-function Arena.open()
-	if folder then
-		folder:ClearAllChildren()
+-- The names of every arena the plan has.
+function Arena.keys(): { string }
+	local keys = {}
+	for key in PlanData.towns.town.arenas do
+		table.insert(keys, key)
 	end
-	closed = nil
+	table.sort(keys)
+	return keys
 end
 
--- Closes the arena of that name for a round, in place of any that is closed now. Call it with the town
--- whole: which way a side faces at its spawn is found by looking.
+-- What an arena is called.
+function Arena.title(key: string): string
+	return plan(key).name
+end
+
+-- Whether two arenas share any ground.
+function Arena.overlap(a: string, b: string): boolean
+	local one, two = plan(a).rect, plan(b).rect
+	return one[1] <= two[3] and two[1] <= one[3] and one[2] <= two[4] and two[2] <= one[4]
+end
+
+-- Whether a place is inside the arena of that name.
+function Arena.inside(key: string): (at: Vector3) -> boolean
+	local rect = plan(key).rect
+	local lo = TownBuilder.cellCorner(rect[1], rect[2]).Position
+	local hi = TownBuilder.cellCorner(rect[3] + 1, rect[4] + 1).Position
+	return function(at: Vector3): boolean
+		return at.X >= lo.X and at.X <= hi.X and at.Z >= lo.Z and at.Z <= hi.Z
+	end
+end
+
+-- Opens an arena again.
+function Arena.open(site: Site)
+	if closed[site.key] == site then
+		closed[site.key] = nil
+		site.folder:Destroy()
+	end
+end
+
+-- Closes the arena of that name for a round; it stays closed until Arena.open. Call it with that part of
+-- the town whole: which way a side faces at its spawn is found by looking.
 function Arena.close(key: string): Site
-	if closed and closed.key == key then
-		return closed
+	local already = closed[key]
+	if already then
+		return already
 	end
-	Arena.open()
-	local into = folder
-	if not into then
-		into = Instance.new("Folder")
-		into.Name = Config.Barrier.Folder
-		into.Parent = workspace
-		folder = into
+	local all = folder
+	if not all then
+		all = Instance.new("Folder")
+		all.Name = Config.Barrier.Folder
+		all.Parent = workspace
+		folder = all
 	end
-	assert(into)
+	assert(all)
+	local into = Instance.new("Folder")
+	into.Name = key
+	into.Parent = all
 
 	local arena = plan(key)
 	local rect = arena.rect
@@ -9778,101 +12123,35 @@ function Arena.close(key: string): Site
 		spots = { A = spots(arena.spawn_a), B = spots(arena.spawn_b) },
 		view = CFrame.lookAt(from, middle),
 		focus = focus,
+		holds = Arena.inside(key),
+		folder = into,
 	}
-	closed = site
+	closed[key] = site
 	return site
 end
 
 return Arena
 ]=] },
-	{ path = { "ServerStorage", "DesertFps", "Rounds", "Rounds" }, class = "ModuleScript", source = [=[
+	{ path = { "ServerStorage", "DesertFps", "Rounds", "Bodies" }, class = "ModuleScript", source = [=[
 --!strict
--- The duel. Server only: it decides who fights, where, when a round starts and who won it.
---
--- With too few players to fight, everyone practises: they stand at the practice spawn among the target
--- dummies, come back a moment after dying, and what they break stands up again by itself (DevConfig).
--- With enough, the first in line are drawn into two sides and play a match: rounds until one side has won
--- RoundConfig.WinRounds of them. A round:
---   ready   the arena is closed, the town is whole again, both sides stand at their spawns with full health
---           and what they carry (Shop/Shop), and cannot move, shoot or throw. The shop is open. It lasts
---           RoundConfig.Ready, or until both have said they are done buying, and always ends on a
---           countdown of RoundConfig.Go
---   fight   until one side is down, or the time is up
---   over    the result shows; then the next round, the sides at the other ends
--- After the last round ("done") the result of the match shows, and the two go to the back of the line.
--- Anyone else waits on the bench with no body, watching the arena from above.
--- Someone with nobody to fight can ask for a bot (the Duel remote: "bot", true): the match is the same, with
--- a bot (Bot/Bot) as side B, and goes on, match after match, until they ask to leave it or another player
--- can be fought. A bot stands where a player would in everything below.
---
--- Clients read all of it from attributes on ReplicatedStorage.DesertFps.Round (Client/RoundClient):
---   Phase "practice" | "ready" | "fight" | "over" | "done", Until (server time the phase ends, 0 if it has no
---   end), Round, ScoreA, ScoreB, Arena (its name), Winner ("A", "B" or "" for nobody) and Reason (a key of
---   RoundConfig.Words.Reasons) of the last round or match, View (where the bench watches from), Bot
---   (whether the match is against a bot).
--- A player's side is their own attribute "Team" ("A" or "B"), nil on the bench and in practice.
+-- Bodies. Server only: Roblox gives nobody a body here (Players.CharacterAutoLoads is off), because where
+-- and when someone stands is decided by the lobby (Lobby/Lobby) and by their match (Rounds/Rounds). Both
+-- ask here. A bot (Bot/Bot) is given one the same way.
 
 local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local Shared = ReplicatedStorage:WaitForChild("DesertFps")
-local Config = require(Shared.Rounds.RoundConfig)
-local CombatConfig = require(Shared.Combat.CombatConfig)
-local DesertFps = script.Parent.Parent
-local Arena = require(script.Parent.Arena)
-local Bot = require(DesertFps.Bot.Bot)
-local Combat = require(DesertFps.Combat.Combat)
-local Dummies = require(DesertFps.Combat.Dummies)
-local Shop = require(DesertFps.Shop.Shop)
-local Structure = require(DesertFps.Destruction.Structure)
-local UtilityService = require(DesertFps.Utility.UtilityService)
-local WeaponService = require(DesertFps.Weapons.WeaponService)
+local Bodies = {}
 
-local Rounds = {}
-
--- What practice is like (DevConfig).
-export type Practice = { Dummies: { Dummies.Spot }?, RebuildSeconds: number?, TestHooks: boolean? }
-
-type Team = { key: string, players: { Player }, score: number }
-type Match = {
-	teams: { Team },
-	round: number,
-	site: Arena.Site?,
-	swapped: boolean, -- side A stands at B's end this round
-	ends: number, -- when the fight is over if nobody has won it (os.clock)
-	called: boolean, -- called off (a test): it ends at once with no winner
-	-- For a match against a bot: whether it should still go on.
-	wanted: (() -> boolean)?,
-}
-
--- How often the state of a round is looked at.
-local TICK = 0.1
--- What two bots that fight each other are called (a test).
-local BOTS = "Bot"
--- Seconds a body may take to arrive before a round goes on without it.
+-- Seconds a body may take to arrive before whoever asked goes on without it.
 local ARRIVE = 15
--- Studs a body stands above the street while it is held there for the countdown.
+-- Studs a body stands above the ground it is put on.
 local HOVER = 0.1
 
-local practice: Practice = {}
-local state: Configuration
-local phase = "practice"
-local line: { Player } = {} -- everyone, in the order they will be drawn for a match
-local match: Match? = nil
-local roundsPlayed = 0 -- over every match: where the duel has got to in RoundConfig.Arenas
-local held: { [Model]: true } = {} -- bodies held still for the countdown
-local arriving: { [Player]: true } = {} -- players whose new body is on its way
-local wantsBot: { [Player]: boolean } = {} -- players who asked to fight a bot
-local botsOnly = false -- a test: bots fight each other
+local arriving: { [any]: true } = {} -- those whose new body is on its way
 
-local function set(name: string, seconds: number?)
-	phase = name
-	state:SetAttribute("Until", if seconds then workspace:GetServerTimeNow() + seconds else 0)
-	state:SetAttribute("Phase", name)
-end
-
-local function living(player: Player): (Model?, Humanoid?)
-	local character = player.Character
+-- Someone's body and its humanoid, if they have one that is alive and in the world.
+function Bodies.living(who: any): (Model?, Humanoid?)
+	local character = who.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	if character and humanoid and humanoid.Health > 0 and character:IsDescendantOf(workspace) then
 		return character, humanoid
@@ -9880,80 +12159,186 @@ local function living(player: Player): (Model?, Humanoid?)
 	return nil, nil
 end
 
--- Gives the player a body. With `at`, a new one stands there (a spot on the street) and is held still until
--- release(). Without, they get one at the practice spawn unless they have a living one already. Returns
--- whether they have a body now.
-local function stand(player: Player, at: CFrame?): boolean
+-- Gives someone a new body. With `at` it stands there (a place on the ground, looking along it); without,
+-- where Roblox puts it (their RespawnLocation). `hold`: it cannot move until Bodies.release. Returns the body,
+-- or nil if they have left or it did not arrive.
+function Bodies.stand(who: any, at: CFrame?, hold: boolean?): Model?
 	-- One body at a time: a second call waits for the first body to arrive.
-	while arriving[player] do
+	while arriving[who] do
 		task.wait()
 	end
-	if player.Parent ~= Players then
-		return false
-	elseif not at and living(player) then
-		return true
+	if who.Parent ~= Players then
+		return nil
 	end
-	arriving[player] = true
-	player.ReplicationFocus = nil
-	local loaded = pcall(player.LoadCharacter, player)
-	arriving[player] = nil
-	local character = player.Character
+	arriving[who] = true
+	who.ReplicationFocus = nil
+	local loaded = pcall(who.LoadCharacter, who)
+	arriving[who] = nil
+	local character = who.Character
 	if not (loaded and character) then
-		return false
+		return nil
 	end
 	if at then
 		local humanoid = character:WaitForChild("Humanoid", ARRIVE)
 		local root = character:WaitForChild("HumanoidRootPart", ARRIVE)
 		if not (humanoid and humanoid:IsA("Humanoid") and root and root:IsA("BasePart")) then
-			return false
+			return nil
 		end
-		root.Anchored = true
-		held[character] = true
+		root.Anchored = hold == true
 		character:PivotTo(at * CFrame.new(0, humanoid.HipHeight + root.Size.Y / 2 + HOVER, 0))
 	end
-	return true
+	return character
 end
 
-local function release()
-	for character in held do
-		local root = character:FindFirstChild("HumanoidRootPart")
-		if root and root:IsA("BasePart") then
-			root.Anchored = false
-		end
+-- Lets a body that was held go.
+function Bodies.release(character: Model)
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if root and root:IsA("BasePart") then
+		root.Anchored = false
 	end
-	table.clear(held)
 end
 
--- Takes the player's body away: they watch the arena from above until they are drawn.
-local function bench(player: Player, site: Arena.Site?)
-	local character = player.Character
+-- Takes someone's body away. `focus`: what the world is loaded round for them from now on (someone who
+-- watches a match has no body and looks at that).
+function Bodies.take(who: any, focus: BasePart?)
+	local character = who.Character
 	if character then
 		character:Destroy()
-		player.Character = nil
+		who.Character = nil
 	end
-	player.ReplicationFocus = if site then site.focus else nil
+	who.ReplicationFocus = focus
 end
 
-local function teamOf(player: Player): Team?
-	if match then
-		for _, team in match.teams do
-			if table.find(team.players, player) then
-				return team
-			end
+Players.PlayerRemoving:Connect(function(player)
+	arriving[player] = nil
+end)
+
+return Bodies
+]=] },
+	{ path = { "ServerStorage", "DesertFps", "Rounds", "Rounds" }, class = "ModuleScript", source = [=[
+--!strict
+-- A match. Server only: it decides when a round starts and who won it.
+--
+-- The lobby (Lobby/Lobby) decides who fights whom and where, and calls Rounds.play with the two sides and
+-- an arena of the town. Several matches go on at once, each in an arena of its own; nothing here is shared
+-- between them. A match is rounds until one side has won RoundConfig.WinRounds of them. A round:
+--   ready   the arena is closed, that part of the town is whole again, both sides stand at their spawns with
+--           full health and what they carry (Shop/Shop), and cannot move, shoot or throw. The shop is open.
+--           It lasts RoundConfig.Ready, or until all have said they are done buying, and always ends on a
+--           countdown of RoundConfig.Go
+--   fight   until one side is down, or the time is up
+--   over    the result shows; then the next round, the sides at the other ends
+-- After the last round ("done") the result of the match shows, and Rounds.play returns it.
+-- A side can be a bot (Bot/Bot): it stands where a player would in everything below.
+--
+-- Clients read a match from attributes on ReplicatedStorage.DesertFps.Matches.<id> (Client/RoundClient):
+--   Phase "starting" (before its first round) | "ready" | "fight" | "over" | "done", Until (server time the phase ends, 0 if it has no end), Round,
+--   ScoreA, ScoreB, Arena (its name), Winner ("A", "B" or "" for nobody) and Reason (a key of
+--   RoundConfig.Words.Reasons) of the last round or of the match, View (where it is watched from), Bot
+--   (whether a side is a bot), Mode (a key of LobbyConfig.Modes), NameA and NameB (who is on each side).
+-- A duelist carries the attributes "Match" (the id) and "Team" ("A" or "B") for as long as they are in one.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("DesertFps")
+local Config = require(Shared.Rounds.RoundConfig)
+local DesertFps = script.Parent.Parent
+local Arena = require(script.Parent.Arena)
+local Bodies = require(script.Parent.Bodies)
+local Bot = require(DesertFps.Bot.Bot)
+local Combat = require(DesertFps.Combat.Combat)
+local Fights = require(DesertFps.Combat.Fights)
+local Shop = require(DesertFps.Shop.Shop)
+local Structure = require(DesertFps.Destruction.Structure)
+local UtilityService = require(DesertFps.Utility.UtilityService)
+local WeaponService = require(DesertFps.Weapons.WeaponService)
+
+local Rounds = {}
+
+-- Called when someone goes from a match that is not over (they left the game, or gave it up), while they
+-- are still listed in it.
+Rounds.Left = {} :: { (who: any, m: any) -> () }
+
+export type Team = { key: string, players: { any }, score: number }
+export type Match = {
+	id: number,
+	mode: string,
+	arena: string,
+	teams: { Team },
+	-- Everyone who started it, on either side, whether or not they are still in it; the side of each; and
+	-- those who went before it was over.
+	started: { any },
+	sides: { [any]: string },
+	quit: { [any]: true },
+	state: Configuration,
+	phase: string,
+	round: number,
+	site: Arena.Site?,
+	swapped: boolean, -- side A stands at B's end this round
+	ends: number, -- when the fight is over if nobody has won it (os.clock)
+	called: boolean, -- called off: it ends at once with no winner
+	draws: number, -- rounds in a row that nobody won
+	held: { [Model]: true }, -- bodies held still for the countdown
+	-- What each of them did in it.
+	kills: { [any]: number },
+	deaths: { [any]: number },
+	wonRounds: { [any]: number },
+}
+-- What Rounds.play is told: the two sides, where, and what kind of match it is (a key of LobbyConfig.Modes).
+export type Spec = { a: { any }, b: { any }, arena: string, mode: string }
+-- How a match ended. `winner` is "A", "B" or nil; `reason` is "rounds" (played out), "left" (the other
+-- side went), "draw" (too many rounds nobody won) or "called" (called off).
+export type Result = {
+	match: Match,
+	winner: string?,
+	reason: string,
+	scores: { number },
+	rounds: number,
+}
+
+-- How often the state of a round is looked at.
+local TICK = 0.1
+-- Seconds the bodies may take to arrive before a round goes on without them.
+local ARRIVE = 15
+
+local folder: Folder
+local matches: { Match } = {}
+local byPlayer: { [any]: Match } = {}
+local nextId = 0
+
+local function set(m: Match, name: string, seconds: number?)
+	m.phase = name
+	m.state:SetAttribute("Until", if seconds then workspace:GetServerTimeNow() + seconds else 0)
+	m.state:SetAttribute("Phase", name)
+end
+
+local function teamOf(m: Match, who: any): Team?
+	for _, team in m.teams do
+		if table.find(team.players, who) then
+			return team
 		end
 	end
 	return nil
 end
 
-local function enough(): boolean
-	return #line >= 2 * Config.TeamSize
+local function other(m: Match, team: Team): Team
+	return if m.teams[1] == team then m.teams[2] else m.teams[1]
+end
+
+local function duelists(m: Match): { any }
+	local all = {}
+	for _, team in m.teams do
+		table.move(team.players, 1, #team.players, #all + 1, all)
+	end
+	return all
 end
 
 -- How many of a side are alive, and the health and armor they have left between them.
 local function strength(team: Team): (number, number, number)
 	local alive, health, armor = 0, 0, 0
 	for _, player in team.players do
-		local character, humanoid = living(player)
+		local character, humanoid = Bodies.living(player)
 		if character and humanoid then
 			alive += 1
 			health += humanoid.Health
@@ -9963,25 +12348,7 @@ local function strength(team: Team): (number, number, number)
 	return alive, health, armor
 end
 
--- Whether the match cannot go on as it is: a side has left, or it was called off.
-local function broken(m: Match): boolean
-	if m.wanted and not m.wanted() then
-		m.called = true
-	end
-	return m.called or #m.teams[1].players == 0 or #m.teams[2].players == 0
-end
-
--- The first in line who has asked to fight a bot.
-local function botAsker(): Player?
-	for _, player in line do
-		if wantsBot[player] then
-			return player
-		end
-	end
-	return nil
-end
-
--- The side that has nobody left in the game, if one has: the other wins the match.
+-- The side that has nobody left in the match, if one has: the other wins it.
 local function gone(m: Match): Team?
 	for _, team in m.teams do
 		if #team.players == 0 then
@@ -9991,8 +12358,9 @@ local function gone(m: Match): Team?
 	return nil
 end
 
-local function other(m: Match, team: Team): Team
-	return if m.teams[1] == team then m.teams[2] else m.teams[1]
+-- Whether the match cannot go on as it is: a side has left, or it was called off.
+local function broken(m: Match): boolean
+	return m.called or gone(m) ~= nil
 end
 
 -- Waits that long, or until `stop` says so. Returns whether it waited the whole time.
@@ -10007,28 +12375,34 @@ local function pause(seconds: number, stop: (() -> boolean)?): boolean
 	return true
 end
 
--- The arena the duel is in after that many rounds.
-local function arenaAfter(played: number): string
-	local arenas = Config.Arenas
-	return arenas[(played // Config.RoundsEach) % #arenas + 1]
+local function release(m: Match)
+	for character in m.held do
+		Bodies.release(character)
+	end
+	table.clear(m.held)
+end
+
+local function names(team: Team): string
+	local all = {}
+	for _, player in team.players do
+		table.insert(all, player.DisplayName)
+	end
+	return table.concat(all, " & ")
 end
 
 -- One round. Returns the side that won it (nil for nobody) and why.
 local function round(m: Match): (Team?, string)
-	WeaponService.setSafe(true)
-	Structure.restore()
-	UtilityService.clear()
-	local site = Arena.close(arenaAfter(roundsPlayed))
+	local fighting = duelists(m)
+	for _, player in fighting do
+		WeaponService.setSafe(player, true)
+	end
+	Structure.restore(Arena.inside(m.arena))
+	UtilityService.clear(fighting)
+	local site = Arena.close(m.arena)
 	m.site = site
 	m.round += 1
 	m.swapped = ((m.round - 1) // Config.SwapEvery) % 2 == 1
-	roundsPlayed += 1
-	state:SetAttribute("View", site.view)
-	for _, player in line do
-		if not teamOf(player) then
-			bench(player, site)
-		end
-	end
+	m.state:SetAttribute("View", site.view)
 
 	-- Everyone to their end, at once; the countdown starts when they are all there.
 	local coming = 0
@@ -10038,11 +12412,15 @@ local function round(m: Match): (Team?, string)
 		for index, player in team.players do
 			if Bot.is(player) then
 				-- A bot is told the round: the ground, who it fights, where they start.
-				(player :: any):brief({ rect = site.rect, enemy = other(m, team).players[1], enemyHome = theirs[1].Position })
+				local enemies = other(m, team).players
+				player:brief({ rect = site.rect, enemy = enemies[1], enemies = enemies, enemyHome = theirs[1].Position, state = m.state })
 			end
 			coming += 1
 			task.spawn(function()
-				stand(player, spots[(index - 1) % #spots + 1])
+				local character = Bodies.stand(player, spots[(index - 1) % #spots + 1], true)
+				if character then
+					m.held[character] = true
+				end
 				coming -= 1
 			end)
 		end
@@ -10051,32 +12429,33 @@ local function round(m: Match): (Team?, string)
 		return coming == 0
 	end)
 
-	state:SetAttribute("Round", m.round)
-	state:SetAttribute("Arena", site.title)
-	set("ready", Config.Ready)
-	Shop.setOpen(true)
+	m.state:SetAttribute("Round", m.round)
+	set(m, "ready", Config.Ready)
+	Shop.setOpen(m, true)
 	local whole = pause(Config.Ready - Config.Go, function()
-		return broken(m) or Shop.ready()
+		return broken(m) or Shop.ready(m)
 	end)
 	if not whole then
-		-- Both are done buying: straight to the countdown.
-		state:SetAttribute("Until", workspace:GetServerTimeNow() + Config.Go)
+		-- All are done buying: straight to the countdown.
+		m.state:SetAttribute("Until", workspace:GetServerTimeNow() + Config.Go)
 	end
 	pause(Config.Go, function()
 		return broken(m)
 	end)
-	Shop.setOpen(false)
-	release()
-	WeaponService.setSafe(false)
+	Shop.setOpen(m, false)
+	release(m)
+	for _, player in fighting do
+		WeaponService.setSafe(player, false)
+	end
 
 	m.ends = os.clock() + Config.Fight
-	set("fight", Config.Fight)
+	set(m, "fight", Config.Fight)
 	while true do
 		local left = gone(m)
 		if left then
 			return other(m, left), "left"
-		elseif broken(m) then
-			return nil, "draw" -- called off, or a match against a bot that is no longer wanted
+		elseif m.called then
+			return nil, "draw"
 		end
 		local a, b = m.teams[1], m.teams[2]
 		local aliveA, healthA, armorA = strength(a)
@@ -10096,34 +12475,118 @@ local function round(m: Match): (Team?, string)
 	end
 end
 
--- A match between two sides, to its end. `wanted`, for a match against a bot: whether it should still go on.
-local function play(teams: { Team }, wanted: (() -> boolean)?)
-	local m: Match = { teams = teams, round = 0, site = nil, swapped = false, ends = 0, called = false, wanted = wanted }
-	match = m
-	state:SetAttribute("Bot", wanted ~= nil)
-	Structure.setRebuild(nil)
-	Dummies.stop()
+-- Takes someone out of their match: they have left the game, or given the match up. With nobody left on
+-- their side the other side wins it.
+function Rounds.leave(who: any)
+	local m = byPlayer[who]
+	if not m then
+		return
+	end
+	m.quit[who] = true
+	for _, heard in Rounds.Left do
+		heard(who, m)
+	end
+	byPlayer[who] = nil
+	local team = teamOf(m, who)
+	if team then
+		table.remove(team.players, table.find(team.players, who) :: number)
+	end
+	Fights.leave(who)
+	Shop.close(who)
+	WeaponService.setSafe(who, false)
+	who:SetAttribute("Match", nil)
+	who:SetAttribute("Team", nil)
+end
+
+-- The match someone is in, if they are in one.
+function Rounds.of(who: any): Match?
+	return byPlayer[who]
+end
+
+-- Every match going on now, oldest first.
+function Rounds.matches(): { Match }
+	return matches
+end
+
+-- Calls a match off: it ends at once with no winner.
+function Rounds.call(m: Match)
+	m.called = true
+end
+
+-- Plays a match to its end, and returns how it ended. The arena must be free (Arena.overlap) and nobody on
+-- either side in another match. It takes minutes: call it in a thread of its own.
+function Rounds.play(spec: Spec): Result
+	nextId += 1
+	local state = Instance.new("Configuration")
+	state.Name = tostring(nextId)
+	local teams: { Team } = { { key = "A", players = table.clone(spec.a), score = 0 }, { key = "B", players = table.clone(spec.b), score = 0 } }
+	local m: Match = {
+		id = nextId,
+		mode = spec.mode,
+		arena = spec.arena,
+		teams = teams,
+		started = {},
+		sides = {},
+		quit = {},
+		state = state,
+		phase = "starting",
+		round = 0,
+		site = nil,
+		swapped = false,
+		ends = 0,
+		called = false,
+		draws = 0,
+		held = {},
+		kills = {},
+		deaths = {},
+		wonRounds = {},
+	}
+	local withBot = false
 	for _, team in teams do
 		for _, player in team.players do
+			table.insert(m.started, player)
+			m.sides[player] = team.key
+			byPlayer[player] = m
+			Fights.enter(player, m, team.key)
+			player:SetAttribute("Match", m.id)
 			player:SetAttribute("Team", team.key)
+			withBot = withBot or Bot.is(player)
 		end
 	end
-	state:SetAttribute("ScoreA", 0)
-	state:SetAttribute("ScoreB", 0)
-	state:SetAttribute("Winner", "")
-	state:SetAttribute("Reason", "")
-	local duelists = {}
-	for _, team in teams do
-		table.move(team.players, 1, #team.players, #duelists + 1, duelists)
+	for name, value in {
+		Phase = "starting",
+		Until = 0,
+		Round = 0,
+		ScoreA = 0,
+		ScoreB = 0,
+		Arena = Arena.title(spec.arena),
+		Winner = "",
+		Reason = "",
+		View = CFrame.identity,
+		Bot = withBot,
+		Mode = spec.mode,
+		NameA = names(teams[1]),
+		NameB = names(teams[2]),
+	} :: { [string]: any } do
+		state:SetAttribute(name, value)
 	end
-	Shop.begin(duelists)
+	state.Parent = folder
+	table.insert(matches, m)
+	Shop.begin(m, m.started)
 
 	local won: Team? = nil
+	local reason = "rounds"
 	while not (won or m.called) do
-		local winner, reason = round(m)
+		local winner, why = round(m)
 		if winner then
 			winner.score += 1
+			m.draws = 0
 			state:SetAttribute("Score" .. winner.key, winner.score)
+			for _, player in winner.players do
+				m.wonRounds[player] = (m.wonRounds[player] or 0) + 1
+			end
+		else
+			m.draws += 1
 		end
 		-- Everyone is paid for the round, and keeps what they carry if they lived through it.
 		local results: { [Player]: Shop.Result } = {}
@@ -10134,230 +12597,149 @@ local function play(teams: { Team }, wanted: (() -> boolean)?)
 		end
 		Shop.settle(results)
 		state:SetAttribute("Winner", if winner then winner.key else "")
-		state:SetAttribute("Reason", reason)
+		state:SetAttribute("Reason", why)
 		local left = gone(m)
 		if left then
-			won = other(m, left)
+			won, reason = other(m, left), "left"
 		elseif winner and winner.score >= Config.WinRounds then
 			won = winner
+		elseif m.draws >= Config.Draws then
+			reason = "draw"
+			break
 		elseif not m.called then
-			set("over", Config.After)
+			set(m, "over", Config.After)
 			pause(Config.After, function()
 				return broken(m)
 			end)
 			left = gone(m)
 			if left then
-				won = other(m, left)
-				state:SetAttribute("Reason", "left")
+				won, reason = other(m, left), "left"
 			end
 		end
 	end
-	if won then
-		state:SetAttribute("Winner", won.key)
-		set("done", Config.MatchAfter)
-		pause(Config.MatchAfter)
-	end
-
-	-- The two leave the arena and go to the back of the line; the town is opened and put right for whoever
-	-- is next.
-	release()
-	WeaponService.setSafe(false)
-	for _, team in teams do
-		for _, player in team.players do
-			player:SetAttribute("Team", nil)
-			bench(player, nil)
-			local at = table.find(line, player)
-			if at then
-				table.remove(line, at)
-				table.insert(line, player)
-			end
-		end
-	end
-	match = nil
-	state:SetAttribute("Bot", false)
-	Shop.finish()
-	Arena.open()
-	Structure.restore()
-	UtilityService.clear()
-end
-
--- Practice, until there are enough players to fight.
-local function train()
-	Structure.setRebuild(practice.RebuildSeconds)
-	if practice.Dummies then
-		Dummies.start(practice.Dummies)
-	end
-	state:SetAttribute("Round", 0)
-	set("practice")
-	for _, player in line do
-		task.spawn(stand, player)
-	end
-	while not (enough() or botAsker() or botsOnly) do
-		task.wait(TICK)
-	end
-	Dummies.stop()
-end
-
-local function run()
-	while true do
-		if enough() then
-			local teams: { Team } = { { key = "A", players = {}, score = 0 }, { key = "B", players = {}, score = 0 } }
-			for index = 1, 2 * Config.TeamSize do
-				table.insert(teams[(index - 1) % 2 + 1].players, line[index])
-			end
-			play(teams)
-		elseif botAsker() or botsOnly then
-			-- Against a bot: the one who asked is side A. (In a test, a second bot is.)
-			local asker = botAsker()
-			local a: any = asker or Bot.new(BOTS .. " A")
-			local b: any = Bot.new(if asker then nil else BOTS .. " B")
-			play({ { key = "A", players = { a }, score = 0 }, { key = "B", players = { b }, score = 0 } }, function(): boolean
-				if asker then
-					return wantsBot[asker] == true and not enough()
-				end
-				return botsOnly
-			end)
-			for _, each in { a, b } do
-				if Bot.is(each) then
-					each:Destroy()
-				end
-			end
-		else
-			train()
-		end
-	end
-end
-
-local function onPlayer(player: Player)
-	table.insert(line, player)
-	player.CharacterAdded:Connect(function(character)
-		local humanoid = character:WaitForChild("Humanoid", ARRIVE)
-		if not (humanoid and humanoid:IsA("Humanoid")) then
-			return
-		end
-		humanoid.Died:Once(function()
-			-- In practice the dead come back by themselves. In a match the next round stands them up.
-			task.wait(CombatConfig.RespawnSeconds)
-			if phase == "practice" and player.Character == character then
-				stand(player)
-			end
-		end)
-	end)
-	if phase == "practice" then
-		task.spawn(stand, player)
+	if m.called then
+		reason = "called"
 	else
-		bench(player, match and match.site)
+		state:SetAttribute("Winner", if won then won.key else "")
+		if reason ~= "rounds" then
+			state:SetAttribute("Reason", reason)
+		end
+		set(m, "done", Config.MatchAfter)
+		pause(Config.MatchAfter, function()
+			return m.called
+		end)
 	end
+
+	-- The match is over: its part of the town is opened and put right for whoever is next, and its
+	-- duelists are nobody's enemies any more. The lobby takes them from here.
+	release(m)
+	local last = duelists(m)
+	for _, player in last do
+		byPlayer[player] = nil
+		Fights.leave(player)
+		WeaponService.setSafe(player, false)
+		player:SetAttribute("Match", nil)
+		player:SetAttribute("Team", nil)
+	end
+	Shop.finish(m)
+	if m.site then
+		Arena.open(m.site)
+	end
+	Structure.restore(Arena.inside(m.arena))
+	UtilityService.clear(m.started)
+	table.remove(matches, table.find(matches, m) :: number)
+	state:Destroy()
+	return {
+		match = m,
+		winner = if won then won.key else nil,
+		reason = reason,
+		scores = { teams[1].score, teams[2].score },
+		rounds = m.round,
+	}
 end
 
-local function onLeft(player: Player)
-	arriving[player] = nil
-	wantsBot[player] = nil
-	local at = table.find(line, player)
-	if at then
-		table.remove(line, at)
-	end
-	local team = teamOf(player)
-	if team then
-		table.remove(team.players, table.find(team.players, player) :: number)
-	end
-end
-
--- A hook for test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevRound:Invoke(what, ...)
---   "state"                  what the duel is doing now
---   "hurt", player, amount, by   takes that much off the player, as a shot to the body from `by` (if given) would
+-- A hook for test scripts (DevConfig.TestHooks): ServerStorage.DesertFps.DevRound:Invoke(what, ...). It
+-- speaks of the match that began last. (DevLobby, in Lobby/Lobby, starts one.)
+--   "state"                  what that match is doing now; `matches` is how many are going on
+--   "hurt", who, amount, by  takes that much off a player (or a body), as a shot to the body from `by` (if
+--                            given) would; returns what was taken
 --   "clock", seconds         the fight under way ends in that many seconds if nobody wins it first
 --   "score", a, b            sets the rounds each side has won
---   "arenas", { names }, each   fights in those arenas from the next round on, `each` rounds in one
---   "restart"                calls the match under way off; a new one starts from nothing, in the first arena
---   "bots", on               bots fight each other, match after match, while nobody else is to be fought
+--   "restart"                calls the match off
 local function testHook()
 	local hook = Instance.new("BindableFunction")
 	hook.Name = "DevRound"
 	hook.OnInvoke = function(what: string, first: any, second: any, third: any): any
-		local m = match
+		local m = matches[#matches]
 		if what == "state" then
 			local teams = {}
 			if m then
 				for _, team in m.teams do
-					local names = {}
+					local all = {}
 					for _, player in team.players do
-						table.insert(names, player.Name)
+						table.insert(all, player.Name)
 					end
-					teams[team.key] = { players = names, score = team.score }
+					teams[team.key] = { players = all, score = team.score }
 				end
 			end
-			local waiting = {}
-			for _, player in line do
-				table.insert(waiting, player.Name)
-			end
 			return {
-				phase = phase,
+				matches = #matches,
+				id = if m then m.id else nil,
+				state = if m then m.state else nil,
+				phase = if m then m.phase else "lobby",
 				round = if m then m.round else 0,
-				arena = if m and m.site then m.site.key else nil,
+				arena = if m then m.arena else nil,
 				swapped = if m then m.swapped else false,
 				left = if m then m.ends - os.clock() else 0,
 				teams = teams,
-				line = waiting,
 			}
 		elseif what == "hurt" then
-			local character = (first :: Player).Character
+			-- `first` is a player, or a body (a bot's, a dummy's).
+			local character = if typeof(first) == "Instance" and first:IsA("Model") then first else (first :: Player).Character
 			if character then
 				return Combat.damage(character, second, { attacker = third, weapon = "rifle", zone = "body", from = character:GetPivot().Position })
 			end
-		elseif what == "clock" and m and phase == "fight" then
+		elseif what == "clock" and m and m.phase == "fight" then
 			m.ends = os.clock() + first
-			state:SetAttribute("Until", workspace:GetServerTimeNow() + first)
+			m.state:SetAttribute("Until", workspace:GetServerTimeNow() + first)
 		elseif what == "score" and m then
 			m.teams[1].score, m.teams[2].score = first, second
-			state:SetAttribute("ScoreA", first)
-			state:SetAttribute("ScoreB", second)
-		elseif what == "arenas" then
-			Config.Arenas = first
-			Config.RoundsEach = second or Config.RoundsEach
+			m.state:SetAttribute("ScoreA", first)
+			m.state:SetAttribute("ScoreB", second)
 		elseif what == "restart" and m then
 			m.called = true
-			roundsPlayed = 0
-		elseif what == "bots" then
-			botsOnly = first == true
 		end
 		return nil
 	end
 	hook.Parent = DesertFps
 end
 
-function Rounds.start(how: Practice)
-	practice = how
-	-- Bodies are given here, not by Roblox: a round decides when and where.
+function Rounds.start(hooks: boolean?)
+	-- Bodies are given by the lobby and by a match, not by Roblox: they decide when and where.
 	Players.CharacterAutoLoads = false
 
-	state = Instance.new("Configuration")
-	state.Name = "Round"
-	for name, value in { Phase = "practice", Until = 0, Round = 0, ScoreA = 0, ScoreB = 0, Arena = "", Winner = "", Reason = "", View = CFrame.identity, Bot = false } :: { [string]: any } do
-		state:SetAttribute(name, value)
-	end
-	state.Parent = Shared
+	folder = Instance.new("Folder")
+	folder.Name = "Matches"
+	folder.Parent = Shared
 
-	Players.PlayerAdded:Connect(onPlayer)
-	for _, player in Players:GetPlayers() do
-		onPlayer(player)
-	end
-	Players.PlayerRemoving:Connect(onLeft)
-	if how.TestHooks then
-		testHook()
-	end
-
-	-- From a client: Duel ("bot", whether they want to fight one).
-	Bot.start()
-	local duel = Instance.new("RemoteEvent")
-	duel.Name = "Duel"
-	duel.OnServerEvent:Connect(function(player: Player, what: unknown, on: unknown)
-		if what == "bot" and typeof(on) == "boolean" then
-			wantsBot[player] = on
+	-- Who killed whom in a match, for what the lobby makes of it afterwards.
+	table.insert(Combat.Died, function(victim, hit)
+		local dead = Fights.owner(victim)
+		local m = dead and byPlayer[dead]
+		if not (m and dead) then
+			return
+		end
+		m.deaths[dead] = (m.deaths[dead] or 0) + 1
+		local killer = hit.attacker
+		if killer and killer ~= dead and byPlayer[killer] == m then
+			m.kills[killer] = (m.kills[killer] or 0) + 1
 		end
 	end)
-	duel.Parent = Shared:WaitForChild("Remotes")
-	task.spawn(run)
+	Players.PlayerRemoving:Connect(Rounds.leave)
+	Bot.start()
+	if hooks then
+		testHook()
+	end
 end
 
 return Rounds
@@ -10367,7 +12749,8 @@ return Rounds
 -- The shop. Server only: it keeps every duelist's credits and what they have bought, and decides every
 -- purchase. Prices and pay are ShopConfig.
 --
--- A duelist has an account for the length of a match (Rounds opens and closes them). Their kit is what they
+-- A duelist has an account for the length of a match (Rounds opens and closes them); the accounts of one
+-- match are a group, which is open for buying or not. Their kit is what they
 -- carry into the next round: the weapon of each slot, what is on each weapon and what was bought for it,
 -- their armor and their utility. The weapons and the utility ask for it when a body is made
 -- (WeaponService.Outfit, UtilityService.Supply). Whoever is alive when a round ends keeps their kit as it
@@ -10407,11 +12790,15 @@ type Account = {
 	lost: number, -- rounds lost in a row
 	ready: boolean,
 	askedAt: number,
+	group: Group,
 }
+-- The accounts of one match.
+type Group = { open: boolean }
 export type Result = "won" | "lost" | "drawn"
 
 local accounts: { [Player]: Account } = {}
-local open = false
+-- By what Rounds calls the match.
+local groups: { [any]: Group } = {}
 local remotes: { [string]: RemoteEvent } = {}
 
 local function startKit(): Kit
@@ -10431,7 +12818,7 @@ local function tell(player: Player, paid: number?)
 		return
 	end
 	remotes.Shop:FireClient(player, if account
-		then { credits = account.credits, open = open, ready = account.ready, owned = account.kit.owned, paid = paid }
+		then { credits = account.credits, open = account.group.open, ready = account.ready, owned = account.kit.owned, paid = paid }
 		else nil)
 end
 
@@ -10467,7 +12854,7 @@ end
 local function buy(player: Player, kind: string, name: string, slot: string?): boolean
 	local account = accounts[player]
 	local character = living(player)
-	if not (account and character and open) then
+	if not (account and character and account.group.open) then
 		return false
 	end
 	local kit = account.kit
@@ -10520,7 +12907,7 @@ local function onBuy(player: Player, kind: unknown, name: unknown, slot: unknown
 	end
 	account.askedAt = now
 	if kind == "ready" then
-		account.ready = open
+		account.ready = account.group.open
 	elseif typeof(name) == "string" and (slot == nil or typeof(slot) == "string") then
 		buy(player, kind, name, slot :: string?)
 	end
@@ -10535,7 +12922,7 @@ Shop.buy = buy
 function Shop.done(who: any)
 	local account = accounts[who]
 	if account then
-		account.ready = open
+		account.ready = account.group.open
 	end
 end
 
@@ -10544,41 +12931,64 @@ function Shop.account(who: any): { credits: number, kit: Kit }?
 	return accounts[who]
 end
 
-function Shop.isOpen(): boolean
-	return open
+-- Whether someone can buy now.
+function Shop.isOpen(who: any): boolean
+	local account = accounts[who]
+	return account ~= nil and account.group.open
 end
 
--- Opens an account for each of a match's players: the starting credits and kit.
-function Shop.begin(players: { Player })
+-- Opens an account for each of a match's players: the starting credits and kit. `match` is whatever the
+-- caller knows the match by.
+function Shop.begin(match: any, players: { Player })
+	local group: Group = { open = false }
+	groups[match] = group
 	for _, player in players do
-		accounts[player] = { credits = Config.Credits.Start, kit = startKit(), lost = 0, ready = false, askedAt = 0 }
+		accounts[player] = { credits = Config.Credits.Start, kit = startKit(), lost = 0, ready = false, askedAt = 0, group = group }
 		tell(player)
 	end
 end
 
--- Closes every account: everyone is in practice again.
-function Shop.finish()
-	open = false
-	for player in accounts do
-		accounts[player] = nil
-		tell(player)
+-- Closes one account: they are out of their match.
+function Shop.close(who: any)
+	if accounts[who] then
+		accounts[who] = nil
+		tell(who)
 	end
 end
 
--- Opens the shop for buying, or closes it. Opening it, nobody is ready yet.
-function Shop.setOpen(on: boolean)
-	open = on
+-- Closes every account of a match.
+function Shop.finish(match: any)
+	local group = groups[match]
+	groups[match] = nil
 	for player, account in accounts do
-		account.ready = false
-		tell(player)
+		if account.group == group then
+			accounts[player] = nil
+			tell(player)
+		end
 	end
 end
 
--- Whether every duelist still in the game has said they are done buying.
-function Shop.ready(): boolean
+-- Opens a match's shop for buying, or closes it. Opening it, nobody is ready yet.
+function Shop.setOpen(match: any, on: boolean)
+	local group = groups[match]
+	if not group then
+		return
+	end
+	group.open = on
+	for player, account in accounts do
+		if account.group == group then
+			account.ready = false
+			tell(player)
+		end
+	end
+end
+
+-- Whether every duelist of a match who is still in the game has said they are done buying.
+function Shop.ready(match: any): boolean
+	local group = groups[match]
 	local any = false
 	for player, account in accounts do
-		if player.Parent == Players then
+		if account.group == group and player.Parent == Players then
 			any = true
 			if not account.ready then
 				return false
@@ -10645,7 +13055,7 @@ function Shop.start()
 		if not account then
 			return true
 		end
-		return open and (name == nil or (account.kit.owned[slot] ~= nil and account.kit.owned[slot][name] == true))
+		return account.group.open and (name == nil or (account.kit.owned[slot] ~= nil and account.kit.owned[slot][name] == true))
 	end
 	UtilityService.Supply = function(player: Player, name: string): number?
 		local account = accounts[player]
@@ -10683,15 +13093,15 @@ function Shop.testHook()
 		local account = player and accounts[player]
 		if what == "state" then
 			return if account
-				then { credits = account.credits, kit = account.kit, ready = account.ready, lost = account.lost, open = open }
-				else { open = open }
+				then { credits = account.credits, kit = account.kit, ready = account.ready, lost = account.lost, open = account.group.open }
+				else { open = false }
 		elseif what == "buy" and player then
 			local bought = buy(player, first, second, third)
 			tell(player)
 			return bought
 		elseif what == "ready" then
 			for each, theirs in accounts do
-				theirs.ready = open
+				theirs.ready = theirs.group.open
 				tell(each)
 			end
 		elseif what == "credits" and account and player then
@@ -10992,6 +13402,7 @@ local DesertFps = (ServerStorage :: any).DesertFps
 local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local Combat = require(DesertFps.Combat.Combat)
+local Fights = require(DesertFps.Combat.Fights)
 local KitModels = require(DesertFps.Assets.KitModels)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
 
@@ -11026,8 +13437,9 @@ local devices: { [BasePart]: Device } = {}
 local remotes: { [string]: RemoteEvent } = {}
 local models: Folder -- what clients show in flight: one model for each utility's piece
 local placed: Folder -- the darts that are stuck in the town
--- Moves on each time the town is cleared of utility: a grenade thrown before then never goes off.
-local era = 0
+-- Moves on, for each thrower, every time what they threw is cleared away: a grenade of theirs thrown before
+-- then never goes off.
+local eras: { [any]: number } = {}
 
 local function isFinite(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
@@ -11089,7 +13501,8 @@ local function pulse(device: Device, what: any)
 	local seen: { Model } = {}
 	local theirs = device.owner.Character
 	for _, character in Combat.all() do
-		if character == theirs or not character:IsA("Model") then
+		local relation = Fights.relation(device.owner, character)
+		if character == theirs or not character:IsA("Model") or relation == "friend" or relation == "apart" then
 			continue
 		end
 		for _, name in SEEN_AT do
@@ -11214,13 +13627,14 @@ local function flat(v: Vector3): Vector3
 end
 
 -- A flash pops at `at`: whoever has a clear line to it is blinded, longer the nearer and the more they look
--- at it. A body carries "BlindUntil" (server time) for as long as it is.
-local function blind(what: any, at: Vector3)
+-- at it: the thrower and their own side too, but nobody outside their match. A body carries "BlindUntil"
+-- (server time) for as long as it is.
+local function blind(owner: any, what: any, at: Vector3)
 	local params = world()
 	local now = workspace:GetServerTimeNow()
 	for _, character in Combat.all() do
 		local head = character:FindFirstChild("Head")
-		if not (head and head:IsA("BasePart") and character:IsA("Model")) then
+		if not (head and head:IsA("BasePart") and character:IsA("Model")) or Fights.relation(owner, character) == "apart" then
 			continue
 		end
 		local to = at - head.Position
@@ -11252,7 +13666,7 @@ function burst(owner: any, name: string, at: Vector3)
 	if what.Kind == "frag" then
 		blast(owner, what, at)
 	elseif what.Kind == "flash" then
-		blind(what, at)
+		blind(owner, what, at)
 	end
 end
 
@@ -11314,9 +13728,9 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 		for _, heard in UtilityService.Thrown do
 			task.spawn(heard, player, name, legs, ends)
 		end
-		local thrown = era
+		local thrown = eras[player] or 0
 		task.delay(what.Fuse, function()
-			if era == thrown then
+			if (eras[player] or 0) == thrown then
 				burst(player, name, ends)
 			end
 		end)
@@ -11334,12 +13748,16 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 	end
 end
 
--- Takes away every dart that is stuck in the town, and every grenade in the air.
-function UtilityService.clear()
-	era += 1
+-- Takes away every dart that is stuck in the town and every grenade in the air that one of `owners` threw.
+function UtilityService.clear(owners: { any })
 	local out: { [Device]: true } = {}
+	for _, owner in owners do
+		eras[owner] = (eras[owner] or 0) + 1
+	end
 	for _, device in devices do
-		out[device] = true
+		if table.find(owners, device.owner) then
+			out[device] = true
+		end
 	end
 	for device in out do
 		remove(device)
@@ -11487,6 +13905,7 @@ local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local KitModels = require(DesertFps.Assets.KitModels)
 local Combat = require(DesertFps.Combat.Combat)
+local Fights = require(DesertFps.Combat.Fights)
 local Hitboxes = require(DesertFps.Combat.Hitboxes)
 
 local WeaponService = {}
@@ -11528,8 +13947,8 @@ local fitted: { [Player]: { [string]: Attachments.Chosen } } = {}
 local weaponModels: Folder, attachmentModels: Folder
 
 local remotes: { [string]: RemoteEvent } = {}
--- While this is on nobody's weapon fires and nobody throws anything (Rounds: the countdown before a round).
-local safe = false
+-- Whoever is in here cannot fire a weapon or throw anything (Rounds: the countdown before their round).
+local safe: { [any]: boolean } = {}
 
 local function isFinite(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
@@ -11767,7 +14186,7 @@ local function onFire(player: Player, origin: unknown, direction: unknown, targe
 	local weapon, slot = weaponOf(gunner)
 	local gun = weapon.Kind == "gun"
 	local now = os.clock()
-	if safe then
+	if safe[player] then
 		tell(player, gunner) -- the client took a round off its count
 		return
 	end
@@ -12033,7 +14452,7 @@ end
 function WeaponService.lower(player: Player, seconds: number): boolean
 	local gunner = gunners[player]
 	local _, humanoid = humanoidOf(player)
-	if not (gunner and humanoid) or safe then
+	if not (gunner and humanoid) or safe[player] then
 		return false
 	end
 	gunner.aiming = false
@@ -12112,9 +14531,9 @@ function WeaponService.held(who: any): any
 	}
 end
 
--- Puts every weapon on safe, or takes them off it.
-function WeaponService.setSafe(on: boolean)
-	safe = on
+-- Puts someone's weapons on safe, or takes them off it.
+function WeaponService.setSafe(who: any, on: boolean)
+	safe[who] = if on then true else nil
 end
 
 function WeaponService.start()
@@ -12162,13 +14581,21 @@ function WeaponService.start()
 		local humanoid = victim:FindFirstChildOfClass("Humanoid")
 		-- What killed is a weapon's name, or the title of something else that kills (a frag).
 		local weapon = (WeaponConfig.Weapons :: any)[hit.weapon]
-		remotes.Killed:FireAllClients(
-			if hit.attacker then hit.attacker.DisplayName else "",
-			if dead then dead.DisplayName elseif humanoid then humanoid.DisplayName else victim.Name,
-			if weapon then weapon.Title else hit.weapon,
-			hit.zone == "head",
-			hit.through == true
-		)
+		-- Told to those whose match it happened in and those who watch it; outside any, to the lobby.
+		local fight = Fights.of(Fights.owner(victim))
+		if not fight then
+			fight = Fights.of(hit.attacker)
+		end
+		for _, told in Fights.audience(fight) do
+			remotes.Killed:FireClient(
+				told,
+				if hit.attacker then hit.attacker.DisplayName else "",
+				if dead then dead.DisplayName elseif humanoid then humanoid.DisplayName else victim.Name,
+				if weapon then weapon.Title else hit.weapon,
+				hit.zone == "head",
+				hit.through == true
+			)
+		end
 	end)
 
 	Players.PlayerAdded:Connect(onPlayer)
@@ -12178,6 +14605,7 @@ function WeaponService.start()
 	Players.PlayerRemoving:Connect(function(player)
 		gunners[player] = nil
 		fitted[player] = nil
+		safe[player] = nil
 	end)
 end
 
@@ -12223,6 +14651,7 @@ local Footsteps = require(Shared.Client:WaitForChild("Footsteps"))
 local SoundConfig = require(Shared:WaitForChild("Sound"):WaitForChild("SoundConfig"))
 local UtilityClient = require(Shared.Client:WaitForChild("UtilityClient"))
 local RoundClient = require(Shared.Client:WaitForChild("RoundClient"))
+local LobbyClient = require(Shared.Client:WaitForChild("LobbyClient"))
 local ShopClient = require(Shared.Client:WaitForChild("ShopClient"))
 local ShopConfig = require(Shared:WaitForChild("Shop"):WaitForChild("ShopConfig"))
 local HudConfig = require(Shared.Client:WaitForChild("HudConfig"))
@@ -12265,16 +14694,21 @@ local viewmodel = Viewmodel.new(
 local hud = Hud.new(player:WaitForChild("PlayerGui"), camera)
 hud:addKey("Attachments", "B")
 -- While a round is getting ready the line under its banner names the shop's keys, or says the player is done.
-RoundClient.start(hud, camera, function(): string?
-	local account = ShopClient.account()
-	if not account then
-		return nil
-	end
-	local key = UserInputService:GetStringForKeyCode(ShopConfig.ReadyKey)
-	return if account.ready
-		then ShopConfig.Words.Waiting
-		else string.format(ShopConfig.Words.Keys, "B", if key == "" then ShopConfig.ReadyKey.Name else key)
-end)
+RoundClient.start(hud, camera, {
+	ready = function(): string?
+		local account = ShopClient.account()
+		if not account then
+			return nil
+		end
+		local key = UserInputService:GetStringForKeyCode(ShopConfig.ReadyKey)
+		return if account.ready
+			then ShopConfig.Words.Waiting
+			else string.format(ShopConfig.Words.Keys, "B", if key == "" then ShopConfig.ReadyKey.Name else key)
+	end,
+	lobby = LobbyClient.line,
+})
+-- The lobby: its line at the top, its menu, and what a match did to the player's record.
+LobbyClient.start(hud, RoundClient.refresh)
 local menu: any = nil -- the loadout, made further down
 local animator: any = nil -- the animations of the body the player has now, which everyone else sees
 -- What a body does with each weapon, to fetch when the body is made.
@@ -12695,13 +15129,15 @@ ContextActionService:BindAction("DoneBuying", function(_, state)
 end, false, ShopConfig.ReadyKey)
 
 ContextActionService:BindAction("FireWeapon", function(_, state)
-	triggerHeld = held(state) and not menu.shown
+	local busy = menu.shown or LobbyClient.shown()
+	triggerHeld = held(state) and not busy
 	triggerFresh = triggerHeld
-	return if menu.shown then Enum.ContextActionResult.Pass else Enum.ContextActionResult.Sink
+	return if busy then Enum.ContextActionResult.Pass else Enum.ContextActionResult.Sink
 end, true, Enum.UserInputType.MouseButton1, Enum.KeyCode.ButtonR2)
 ContextActionService:BindAction("AimWeapon", function(_, state)
-	aimHeld = held(state) and not menu.shown
-	return if menu.shown then Enum.ContextActionResult.Pass else Enum.ContextActionResult.Sink
+	local busy = menu.shown or LobbyClient.shown()
+	aimHeld = held(state) and not busy
+	return if busy then Enum.ContextActionResult.Pass else Enum.ContextActionResult.Sink
 end, false, Enum.UserInputType.MouseButton2, Enum.KeyCode.ButtonL2)
 ContextActionService:BindAction("Loadout", function(_, state)
 	if held(state) then

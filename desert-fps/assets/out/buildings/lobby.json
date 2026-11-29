@@ -1,0 +1,2745 @@
+{
+ "name": "lobby",
+ "title": "Lobby",
+ "size": [
+  120.0,
+  80.0
+ ],
+ "placements": [
+  {
+   "piece": "paving_a",
+   "pos": [
+    4.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    12.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    20.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    28.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    36.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    44.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    52.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    60.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    68.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    76.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    84.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    92.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    100.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    108.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    116.0,
+    -4.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    4.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    12.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    20.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    28.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    36.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    44.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    52.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    60.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    68.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    76.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    84.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    92.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    100.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    108.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    116.0,
+    -12.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    4.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    12.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    20.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    28.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    36.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    44.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    52.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    60.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    68.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    76.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    84.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    92.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    100.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    108.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    116.0,
+    -20.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    4.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    12.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    20.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    28.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    36.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    44.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    52.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    60.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    68.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    76.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    84.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    92.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    100.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    108.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    116.0,
+    -28.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    4.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    12.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    20.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    28.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    36.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    44.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    52.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    60.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    68.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    76.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    84.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    92.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    100.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    108.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    116.0,
+    -36.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    4.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    12.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    20.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    28.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    36.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    44.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    52.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    60.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    68.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    76.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    84.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    92.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    100.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    108.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    116.0,
+    -44.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    4.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    12.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    20.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    28.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    36.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    44.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    52.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    60.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    68.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_bricks",
+   "pos": [
+    76.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    84.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    92.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    100.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    108.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    116.0,
+    -52.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    4.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    12.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    20.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    28.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    36.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    44.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    52.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    60.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    68.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    76.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    84.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    92.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    100.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    108.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    116.0,
+    -60.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    4.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    12.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    20.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    28.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    36.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    44.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    52.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    60.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    68.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    76.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    84.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    92.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    100.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    108.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    116.0,
+    -68.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    4.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    12.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    20.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    28.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    36.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    44.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    52.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    60.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    68.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    76.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    84.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    92.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    100.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    108.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    116.0,
+    -76.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    52.0,
+    28.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    60.0,
+    28.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    68.0,
+    28.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    52.0,
+    20.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    60.0,
+    20.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    68.0,
+    20.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    52.0,
+    12.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    60.0,
+    12.0,
+    -0.49
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    68.0,
+    12.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "paving_b",
+   "pos": [
+    52.0,
+    4.0,
+    -0.49
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "paving_a",
+   "pos": [
+    60.0,
+    4.0,
+    -0.49
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "paving_c",
+   "pos": [
+    68.0,
+    4.0,
+    -0.49
+   ],
+   "turn": 270
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    4.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    4.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    12.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    12.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    20.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    20.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    28.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    28.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    36.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    36.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    44.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    44.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    52.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    60.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    68.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    76.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    76.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    84.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    84.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    92.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    92.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    100.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    100.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    108.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    108.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    116.0,
+    -0.0,
+    0.0
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    116.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    0.0,
+    -4.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    120.0,
+    -4.0,
+    0.0
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    0.0,
+    -12.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    120.0,
+    -12.0,
+    0.0
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    0.0,
+    -20.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    120.0,
+    -20.0,
+    0.0
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    0.0,
+    -28.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    0.0,
+    -52.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    0.0,
+    -60.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    0.0,
+    -68.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    120.0,
+    -68.0,
+    0.0
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    0.0,
+    -76.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "parapet_crenel",
+   "pos": [
+    120.0,
+    -76.0,
+    0.0
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "parapet_corner",
+   "pos": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "parapet_corner",
+   "pos": [
+    120.0,
+    0.0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "parapet_corner",
+   "pos": [
+    0.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "parapet_corner",
+   "pos": [
+    120.0,
+    -80.0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "pillar",
+   "pos": [
+    48.0,
+    0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "lantern_wall",
+   "pos": [
+    48.0,
+    -1.4,
+    8.6
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "pillar",
+   "pos": [
+    72.0,
+    0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "lantern_wall",
+   "pos": [
+    72.0,
+    -1.4,
+    8.6
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "pillar",
+   "pos": [
+    120.0,
+    -24.0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "pillar",
+   "pos": [
+    120.0,
+    -64.0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "pergola",
+   "pos": [
+    20.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "rug",
+   "pos": [
+    20.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "lantern",
+   "pos": [
+    20.0,
+    -8.8,
+    8.3
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "pergola",
+   "pos": [
+    36.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "rug",
+   "pos": [
+    36.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "lantern",
+   "pos": [
+    36.0,
+    -8.8,
+    8.3
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "pergola",
+   "pos": [
+    52.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "rug",
+   "pos": [
+    52.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "lantern",
+   "pos": [
+    52.0,
+    -8.8,
+    8.3
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "pergola",
+   "pos": [
+    68.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "rug",
+   "pos": [
+    68.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "lantern",
+   "pos": [
+    68.0,
+    -8.8,
+    8.3
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "pergola",
+   "pos": [
+    92.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "rug",
+   "pos": [
+    92.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "lantern",
+   "pos": [
+    92.0,
+    -8.8,
+    8.3
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "banner",
+   "pos": [
+    28.0,
+    -8.4,
+    9.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "pillar",
+   "pos": [
+    28.0,
+    -8.1,
+    0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "banner",
+   "pos": [
+    60.0,
+    -8.4,
+    9.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "pillar",
+   "pos": [
+    60.0,
+    -8.1,
+    0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "stack_crates",
+   "pos": [
+    101.0,
+    -12.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "barrel",
+   "pos": [
+    106.5,
+    -10.5,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "banner",
+   "pos": [
+    92.0,
+    -8.4,
+    9.0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "pillar",
+   "pos": [
+    87.9,
+    -8.1,
+    0
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "well",
+   "pos": [
+    60.0,
+    -40.0,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "cart",
+   "pos": [
+    45.0,
+    -28.0,
+    0.01
+   ],
+   "turn": 20
+  },
+  {
+   "piece": "sacks",
+   "pos": [
+    76.0,
+    -28.0,
+    0.01
+   ],
+   "turn": -15
+  },
+  {
+   "piece": "barrel",
+   "pos": [
+    78.2,
+    -34.0,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "barrel",
+   "pos": [
+    75.4,
+    -33.4,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "crate",
+   "pos": [
+    43.0,
+    -52.0,
+    0.01
+   ],
+   "turn": 12
+  },
+  {
+   "piece": "crate",
+   "pos": [
+    46.3,
+    -50.8,
+    0.01
+   ],
+   "turn": -8
+  },
+  {
+   "piece": "pot_tall",
+   "pos": [
+    77.6,
+    -52.0,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "pot_round",
+   "pos": [
+    74.6,
+    -53.2,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "counter",
+   "pos": [
+    109.0,
+    -36.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "counter",
+   "pos": [
+    109.0,
+    -44.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "counter",
+   "pos": [
+    109.0,
+    -52.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "awning",
+   "pos": [
+    105.5,
+    -44.0,
+    9.2
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "stack_crates",
+   "pos": [
+    108.0,
+    -26.5,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "crate",
+   "pos": [
+    108.0,
+    -61.0,
+    0.01
+   ],
+   "turn": 30
+  },
+  {
+   "piece": "wall2_plain",
+   "pos": [
+    0.0,
+    -36.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "wall2_plain",
+   "pos": [
+    0.0,
+    -44.0,
+    0.0
+   ],
+   "turn": -90
+  },
+  {
+   "piece": "corner2",
+   "pos": [
+    0,
+    -32.0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "corner2",
+   "pos": [
+    0,
+    -48.0,
+    0.0
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "lantern_wall",
+   "pos": [
+    1.4,
+    -32.6,
+    10.2
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "lantern_wall",
+   "pos": [
+    1.4,
+    -47.4,
+    10.2
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "potted_plant",
+   "pos": [
+    2.2,
+    -30.4,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "potted_plant",
+   "pos": [
+    2.2,
+    -49.6,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "pergola",
+   "pos": [
+    12.0,
+    -60.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "rug",
+   "pos": [
+    12.0,
+    -60.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "tea_table",
+   "pos": [
+    12.0,
+    -60.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "lantern",
+   "pos": [
+    12.0,
+    -60.0,
+    8.3
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "pergola",
+   "pos": [
+    28.0,
+    -60.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "rug",
+   "pos": [
+    28.0,
+    -60.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "tea_table",
+   "pos": [
+    28.0,
+    -60.0,
+    0.01
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "lantern",
+   "pos": [
+    28.0,
+    -60.0,
+    8.3
+   ],
+   "turn": 0.0
+  },
+  {
+   "piece": "divan",
+   "pos": [
+    12.0,
+    -69.6,
+    0.01
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "divan",
+   "pos": [
+    28.0,
+    -69.6,
+    0.01
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "divan",
+   "pos": [
+    2.4,
+    -60.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "pot_round",
+   "pos": [
+    20.0,
+    -68.0,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "stall",
+   "pos": [
+    92.0,
+    -69.0,
+    0.01
+   ],
+   "turn": 180
+  },
+  {
+   "piece": "sacks",
+   "pos": [
+    101.5,
+    -68.0,
+    0.01
+   ],
+   "turn": 40
+  },
+  {
+   "piece": "baskets",
+   "pos": [
+    85.0,
+    -69.5,
+    0.01
+   ],
+   "turn": -20
+  },
+  {
+   "piece": "palm_bed",
+   "pos": [
+    4.0,
+    -4.0,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "palm_bed",
+   "pos": [
+    116.0,
+    -4.0,
+    0.01
+   ],
+   "turn": 90
+  },
+  {
+   "piece": "tree",
+   "pos": [
+    115.5,
+    -75.5,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "cypress",
+   "pos": [
+    5.0,
+    -75.0,
+    0.01
+   ],
+   "turn": 0
+  },
+  {
+   "piece": "cypress",
+   "pos": [
+    60.0,
+    -77.5,
+    0.01
+   ],
+   "turn": 0
+  }
+ ],
+ "marks": [
+  {
+   "kind": "pad",
+   "pos": [
+    20.0,
+    -12.0,
+    0.05
+   ],
+   "mode": "duel",
+   "side": "A",
+   "size": [
+    6.4,
+    6.4
+   ]
+  },
+  {
+   "kind": "pad",
+   "pos": [
+    36.0,
+    -12.0,
+    0.05
+   ],
+   "mode": "duel",
+   "side": "B",
+   "size": [
+    6.4,
+    6.4
+   ]
+  },
+  {
+   "kind": "sign",
+   "pos": [
+    28.0,
+    -12.0,
+    7.0
+   ],
+   "mode": "duel"
+  },
+  {
+   "kind": "pad",
+   "pos": [
+    52.0,
+    -12.0,
+    0.05
+   ],
+   "mode": "pairs",
+   "side": "A",
+   "size": [
+    6.4,
+    6.4
+   ]
+  },
+  {
+   "kind": "pad",
+   "pos": [
+    68.0,
+    -12.0,
+    0.05
+   ],
+   "mode": "pairs",
+   "side": "B",
+   "size": [
+    6.4,
+    6.4
+   ]
+  },
+  {
+   "kind": "sign",
+   "pos": [
+    60.0,
+    -12.0,
+    7.0
+   ],
+   "mode": "pairs"
+  },
+  {
+   "kind": "pad",
+   "pos": [
+    92.0,
+    -12.0,
+    0.05
+   ],
+   "mode": "bot",
+   "side": "A",
+   "size": [
+    6.4,
+    6.4
+   ]
+  },
+  {
+   "kind": "sign",
+   "pos": [
+    92.0,
+    -12.0,
+    10.5
+   ],
+   "mode": "bot"
+  },
+  {
+   "kind": "dummy",
+   "pos": [
+    134.0,
+    -36.0,
+    -0.3
+   ],
+   "turn": 90,
+   "armor": "none"
+  },
+  {
+   "kind": "dummy",
+   "pos": [
+    154.0,
+    -44.0,
+    -0.3
+   ],
+   "turn": 90,
+   "armor": "heavy"
+  },
+  {
+   "kind": "dummy",
+   "pos": [
+    176.0,
+    -40.0,
+    -0.3
+   ],
+   "turn": 90,
+   "armor": "heavy",
+   "pace": 22
+  },
+  {
+   "kind": "board",
+   "pos": [
+    1.75,
+    -40.0,
+    6.4
+   ],
+   "turn": -90,
+   "size": [
+    13.0,
+    8.4
+   ]
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    42.5,
+    -60.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    45.5,
+    -68.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    50.5,
+    -60.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    53.5,
+    -68.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    58.5,
+    -60.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    61.5,
+    -68.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    66.5,
+    -60.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    69.5,
+    -68.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    74.5,
+    -60.0,
+    0.0
+   ],
+   "turn": 0
+  },
+  {
+   "kind": "spawn",
+   "pos": [
+    77.5,
+    -68.0,
+    0.0
+   ],
+   "turn": 0
+  }
+ ]
+}

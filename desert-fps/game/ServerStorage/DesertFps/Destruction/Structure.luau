@@ -39,6 +39,7 @@ type Entity = {
 	holds: { Entity }, -- pieces it can hold up (holders and beside, the other way round)
 	down: boolean,
 	back: number, -- for a loose piece that is down: when it may be put back (os.clock)
+	era: number, -- moves on each time the piece is stood up again: a collapse still on its way to it is over
 }
 
 local random = Random.new()
@@ -48,8 +49,6 @@ local roots: { Instance } = {}
 local all: { Entity } = {}
 -- Seconds until a destroyed piece is stood up again (a testing aid, DevConfig.RebuildSeconds); nil in a real round.
 local rebuildSeconds: number? = nil
--- Moves on each time everything is stood up again: a collapse that was still running then is over.
-local era = 0
 -- Loose pieces that fell and lie as rubble.
 local fallen: { [Instance]: true } = {}
 
@@ -131,6 +130,7 @@ local function newEntity(piece: string, instance: Instance, lo: Vector3, hi: Vec
 		holds = {},
 		down = false,
 		back = 0,
+		era = 0,
 	}
 end
 
@@ -323,9 +323,9 @@ local function settle(gone: Entity)
 		if firm[entity] == nil then
 			entity.down = true
 			local away = ((entity.lo + entity.hi) / 2 - from).Magnitude
-			local now = era
+			local now = entity.era
 			task.delay(away / Rules.Speed, function()
-				if era == now then
+				if entity.era == now then
 					bringDown(entity)
 				end
 			end)
@@ -469,14 +469,15 @@ function Structure.register(root: Instance, groundY: number): { pieces: number, 
 end
 
 -- Stands everything up again as it was built: what came down, and what was only damaged. Rubble is cleared
--- away. Returns how many pieces had to be stood up or mended.
-function Structure.restore(): number
-	era += 1
+-- away. `inside`, if given, says which part of the town: only what stands there (by its middle) is touched.
+-- Returns how many pieces had to be stood up or mended.
+function Structure.restore(inside: ((at: Vector3) -> boolean)?): number
 	local count = 0
 	for _, entity in all do
-		if not entity.home:IsDescendantOf(workspace) then
+		if not entity.home:IsDescendantOf(workspace) or (inside and not inside((entity.lo + entity.hi) / 2)) then
 			continue
 		end
+		entity.era += 1
 		if entity.breakable then
 			local standing = entity.instance
 			local whole = standing.Parent ~= nil
@@ -499,7 +500,10 @@ function Structure.restore(): number
 		end
 	end
 	for rubble in fallen do
-		rubble:Destroy()
+		local at = if rubble:IsA("PVInstance") then rubble:GetPivot().Position else nil
+		if not (inside and at) or inside(at) then
+			rubble:Destroy()
+		end
 	end
 	return count
 end

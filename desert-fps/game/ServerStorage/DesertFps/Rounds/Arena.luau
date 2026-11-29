@@ -4,6 +4,7 @@
 -- cells each side spawns on, and the street cells just outside it where a way out is closed. Closing one
 -- stands an unseen wall along every side that does not lie on the town wall, and a see-through curtain
 -- where a street crosses that line (RoundConfig.Barrier).
+-- Arenas that do not overlap can be closed at the same time, each for a match of its own.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
@@ -24,12 +25,16 @@ export type Site = {
 	-- Where someone with no body watches from, and a part in the middle to load the town round.
 	view: CFrame,
 	focus: BasePart,
+	-- Whether a place is inside it (on the ground or above it).
+	holds: (at: Vector3) -> boolean,
+	-- Its walls and curtains.
+	folder: Folder,
 }
 
 type Plan = { name: string, rect: { number }, spawn_a: { { number } }, spawn_b: { { number } }, barriers: { { number } } }
 
 local folder: Folder? = nil
-local closed: Site? = nil
+local closed: { [string]: Site } = {}
 
 local function plan(key: string): Plan
 	local found = PlanData.towns.town.arenas[key]
@@ -76,29 +81,63 @@ local function openSides(rect: { number }, size: number): { { row: number?, colu
 	return sides
 end
 
--- Opens the town again: nothing is closed.
-function Arena.open()
-	if folder then
-		folder:ClearAllChildren()
+-- The names of every arena the plan has.
+function Arena.keys(): { string }
+	local keys = {}
+	for key in PlanData.towns.town.arenas do
+		table.insert(keys, key)
 	end
-	closed = nil
+	table.sort(keys)
+	return keys
 end
 
--- Closes the arena of that name for a round, in place of any that is closed now. Call it with the town
--- whole: which way a side faces at its spawn is found by looking.
+-- What an arena is called.
+function Arena.title(key: string): string
+	return plan(key).name
+end
+
+-- Whether two arenas share any ground.
+function Arena.overlap(a: string, b: string): boolean
+	local one, two = plan(a).rect, plan(b).rect
+	return one[1] <= two[3] and two[1] <= one[3] and one[2] <= two[4] and two[2] <= one[4]
+end
+
+-- Whether a place is inside the arena of that name.
+function Arena.inside(key: string): (at: Vector3) -> boolean
+	local rect = plan(key).rect
+	local lo = TownBuilder.cellCorner(rect[1], rect[2]).Position
+	local hi = TownBuilder.cellCorner(rect[3] + 1, rect[4] + 1).Position
+	return function(at: Vector3): boolean
+		return at.X >= lo.X and at.X <= hi.X and at.Z >= lo.Z and at.Z <= hi.Z
+	end
+end
+
+-- Opens an arena again.
+function Arena.open(site: Site)
+	if closed[site.key] == site then
+		closed[site.key] = nil
+		site.folder:Destroy()
+	end
+end
+
+-- Closes the arena of that name for a round; it stays closed until Arena.open. Call it with that part of
+-- the town whole: which way a side faces at its spawn is found by looking.
 function Arena.close(key: string): Site
-	if closed and closed.key == key then
-		return closed
+	local already = closed[key]
+	if already then
+		return already
 	end
-	Arena.open()
-	local into = folder
-	if not into then
-		into = Instance.new("Folder")
-		into.Name = Config.Barrier.Folder
-		into.Parent = workspace
-		folder = into
+	local all = folder
+	if not all then
+		all = Instance.new("Folder")
+		all.Name = Config.Barrier.Folder
+		all.Parent = workspace
+		folder = all
 	end
-	assert(into)
+	assert(all)
+	local into = Instance.new("Folder")
+	into.Name = key
+	into.Parent = all
 
 	local arena = plan(key)
 	local rect = arena.rect
@@ -208,8 +247,10 @@ function Arena.close(key: string): Site
 		spots = { A = spots(arena.spawn_a), B = spots(arena.spawn_b) },
 		view = CFrame.lookAt(from, middle),
 		focus = focus,
+		holds = Arena.inside(key),
+		folder = into,
 	}
-	closed = site
+	closed[key] = site
 	return site
 end
 

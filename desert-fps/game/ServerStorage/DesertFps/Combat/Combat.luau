@@ -7,6 +7,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local CombatConfig = require(ReplicatedStorage:WaitForChild("DesertFps").Combat.CombatConfig)
+local Fights = require(script.Parent.Fights)
 local Hitboxes = require(script.Parent.Hitboxes)
 
 local Combat = {}
@@ -70,9 +71,11 @@ function Combat.all(): { Instance }
 end
 
 -- Takes `amount` off the victim's armor, then its health. Returns what was taken and whether it killed.
+-- Nothing is taken from someone the attacker is not fighting: their own side, another match, the lobby
+-- (Combat/Fights).
 function Combat.damage(victim: Model, amount: number, hit: Hit): (number, boolean)
 	local humanoid = victim:FindFirstChildOfClass("Humanoid")
-	if not (combatants[victim] and humanoid and humanoid.Health > 0) then
+	if not (combatants[victim] and humanoid and humanoid.Health > 0) or not Fights.hurts(hit.attacker, victim) then
 		return 0, false
 	end
 	local armor = (victim:GetAttribute("Armor") :: number?) or 0

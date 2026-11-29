@@ -28,6 +28,7 @@ local Footsteps = require(Shared.Client:WaitForChild("Footsteps"))
 local SoundConfig = require(Shared:WaitForChild("Sound"):WaitForChild("SoundConfig"))
 local UtilityClient = require(Shared.Client:WaitForChild("UtilityClient"))
 local RoundClient = require(Shared.Client:WaitForChild("RoundClient"))
+local LobbyClient = require(Shared.Client:WaitForChild("LobbyClient"))
 local ShopClient = require(Shared.Client:WaitForChild("ShopClient"))
 local ShopConfig = require(Shared:WaitForChild("Shop"):WaitForChild("ShopConfig"))
 local HudConfig = require(Shared.Client:WaitForChild("HudConfig"))
@@ -70,16 +71,21 @@ local viewmodel = Viewmodel.new(
 local hud = Hud.new(player:WaitForChild("PlayerGui"), camera)
 hud:addKey("Attachments", "B")
 -- While a round is getting ready the line under its banner names the shop's keys, or says the player is done.
-RoundClient.start(hud, camera, function(): string?
-	local account = ShopClient.account()
-	if not account then
-		return nil
-	end
-	local key = UserInputService:GetStringForKeyCode(ShopConfig.ReadyKey)
-	return if account.ready
-		then ShopConfig.Words.Waiting
-		else string.format(ShopConfig.Words.Keys, "B", if key == "" then ShopConfig.ReadyKey.Name else key)
-end)
+RoundClient.start(hud, camera, {
+	ready = function(): string?
+		local account = ShopClient.account()
+		if not account then
+			return nil
+		end
+		local key = UserInputService:GetStringForKeyCode(ShopConfig.ReadyKey)
+		return if account.ready
+			then ShopConfig.Words.Waiting
+			else string.format(ShopConfig.Words.Keys, "B", if key == "" then ShopConfig.ReadyKey.Name else key)
+	end,
+	lobby = LobbyClient.line,
+})
+-- The lobby: its line at the top, its menu, and what a match did to the player's record.
+LobbyClient.start(hud, RoundClient.refresh)
 local menu: any = nil -- the loadout, made further down
 local animator: any = nil -- the animations of the body the player has now, which everyone else sees
 -- What a body does with each weapon, to fetch when the body is made.
@@ -500,13 +506,15 @@ ContextActionService:BindAction("DoneBuying", function(_, state)
 end, false, ShopConfig.ReadyKey)
 
 ContextActionService:BindAction("FireWeapon", function(_, state)
-	triggerHeld = held(state) and not menu.shown
+	local busy = menu.shown or LobbyClient.shown()
+	triggerHeld = held(state) and not busy
 	triggerFresh = triggerHeld
-	return if menu.shown then Enum.ContextActionResult.Pass else Enum.ContextActionResult.Sink
+	return if busy then Enum.ContextActionResult.Pass else Enum.ContextActionResult.Sink
 end, true, Enum.UserInputType.MouseButton1, Enum.KeyCode.ButtonR2)
 ContextActionService:BindAction("AimWeapon", function(_, state)
-	aimHeld = held(state) and not menu.shown
-	return if menu.shown then Enum.ContextActionResult.Pass else Enum.ContextActionResult.Sink
+	local busy = menu.shown or LobbyClient.shown()
+	aimHeld = held(state) and not busy
+	return if busy then Enum.ContextActionResult.Pass else Enum.ContextActionResult.Sink
 end, false, Enum.UserInputType.MouseButton2, Enum.KeyCode.ButtonL2)
 ContextActionService:BindAction("Loadout", function(_, state)
 	if held(state) then

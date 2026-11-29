@@ -1,11 +1,11 @@
--- Test: the bot (Bot/Bot). Run on the SERVER of a playtest, alone in practice, with DevConfig.TestHooks on:
--- it has two bots fight each other (DevRound's "bots") and watches them through DevBot. It takes up to three
+-- Test: the bot (Bot/Bot). Run on the SERVER of a playtest, alone in the lobby, with DevConfig.TestHooks on:
+-- it has two bots fight each other (DevLobby's "bots") and watches them through DevBot. It takes up to three
 -- minutes, mostly waiting for a round to be fought. Returns one line per check, each starting "ok" or "WRONG":
 --   asked for, two bots are drawn into a match of their own: bodies at the two ends, held for the countdown
 --   they buy while the round is getting ready, and say they are done (the fight begins early)
 --   in the fight each leaves its spawn, and they find each other: shots are fired
 --   the round is decided, and paid like any other
---   called off, the bots are gone and it is practice again
+--   called off, the bots are gone and no match is left
 -- It cannot tell how well a bot plays. That is watched.
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -15,7 +15,17 @@ local RoundConfig = require(ReplicatedStorage.DesertFps.Rounds.RoundConfig)
 local ShopConfig = require(ReplicatedStorage.DesertFps.Shop.ShopConfig)
 local round = ServerStorage.DesertFps.DevRound :: BindableFunction
 local bot = ServerStorage.DesertFps.DevBot :: BindableFunction
-local state = ReplicatedStorage.DesertFps.Round
+local lobby = ServerStorage.DesertFps.DevLobby :: BindableFunction
+-- The match that began last, as clients read it; in none, its phase reads "lobby".
+local state = {
+	GetAttribute = function(_, name: string): any
+		local match = round:Invoke("state").state
+		if match then
+			return match:GetAttribute(name)
+		end
+		return if name == "Phase" then "lobby" else nil
+	end,
+}
 
 local lines = {}
 local function check(right: boolean, what: string)
@@ -33,7 +43,7 @@ local function reach(name: string, most: number): boolean
 	return false
 end
 
-round:Invoke("bots", true)
+lobby:Invoke("bots", true, "market")
 check(reach("ready", 25), "asked for, two bots are drawn into a match: round 1 is getting ready")
 check(state:GetAttribute("Bot") == true, "clients are told it is a match with bots")
 local told = bot:Invoke("state")
@@ -73,15 +83,13 @@ if winner ~= "" then
 end
 
 -- Called off.
-round:Invoke("bots", false)
-check(reach("practice", RoundConfig.After + 20), "called off, it is practice again")
+lobby:Invoke("bots", false)
+check(reach("lobby", RoundConfig.After + 20), "called off, no match is left")
 task.wait(1)
 check(#workspace.Bots:GetChildren() == 0 and #bot:Invoke("state") == 0, "the bots are gone")
-check(state:GetAttribute("Bot") == false, "and clients are told so")
 local player = Players:GetPlayers()[1]
 if player then
-	task.wait(2)
-	check(player.Character ~= nil and player.Character:IsDescendantOf(workspace), "the player has a body again")
+	check(player.Character ~= nil and player.Character:IsDescendantOf(workspace), "the player kept their body, in the lobby, all the while")
 end
 
 return table.concat(lines, "\n")

@@ -17,6 +17,7 @@ local DesertFps = (ServerStorage :: any).DesertFps
 local Breakable = require(DesertFps.Destruction.Breakable)
 local Structure = require(DesertFps.Destruction.Structure)
 local Combat = require(DesertFps.Combat.Combat)
+local Fights = require(DesertFps.Combat.Fights)
 local KitModels = require(DesertFps.Assets.KitModels)
 local WeaponService = require(DesertFps.Weapons.WeaponService)
 
@@ -51,8 +52,9 @@ local devices: { [BasePart]: Device } = {}
 local remotes: { [string]: RemoteEvent } = {}
 local models: Folder -- what clients show in flight: one model for each utility's piece
 local placed: Folder -- the darts that are stuck in the town
--- Moves on each time the town is cleared of utility: a grenade thrown before then never goes off.
-local era = 0
+-- Moves on, for each thrower, every time what they threw is cleared away: a grenade of theirs thrown before
+-- then never goes off.
+local eras: { [any]: number } = {}
 
 local function isFinite(v: Vector3): boolean
 	return v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
@@ -114,7 +116,8 @@ local function pulse(device: Device, what: any)
 	local seen: { Model } = {}
 	local theirs = device.owner.Character
 	for _, character in Combat.all() do
-		if character == theirs or not character:IsA("Model") then
+		local relation = Fights.relation(device.owner, character)
+		if character == theirs or not character:IsA("Model") or relation == "friend" or relation == "apart" then
 			continue
 		end
 		for _, name in SEEN_AT do
@@ -239,13 +242,14 @@ local function flat(v: Vector3): Vector3
 end
 
 -- A flash pops at `at`: whoever has a clear line to it is blinded, longer the nearer and the more they look
--- at it. A body carries "BlindUntil" (server time) for as long as it is.
-local function blind(what: any, at: Vector3)
+-- at it: the thrower and their own side too, but nobody outside their match. A body carries "BlindUntil"
+-- (server time) for as long as it is.
+local function blind(owner: any, what: any, at: Vector3)
 	local params = world()
 	local now = workspace:GetServerTimeNow()
 	for _, character in Combat.all() do
 		local head = character:FindFirstChild("Head")
-		if not (head and head:IsA("BasePart") and character:IsA("Model")) then
+		if not (head and head:IsA("BasePart") and character:IsA("Model")) or Fights.relation(owner, character) == "apart" then
 			continue
 		end
 		local to = at - head.Position
@@ -277,7 +281,7 @@ function burst(owner: any, name: string, at: Vector3)
 	if what.Kind == "frag" then
 		blast(owner, what, at)
 	elseif what.Kind == "flash" then
-		blind(what, at)
+		blind(owner, what, at)
 	end
 end
 
@@ -339,9 +343,9 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 		for _, heard in UtilityService.Thrown do
 			task.spawn(heard, player, name, legs, ends)
 		end
-		local thrown = era
+		local thrown = eras[player] or 0
 		task.delay(what.Fuse, function()
-			if era == thrown then
+			if (eras[player] or 0) == thrown then
 				burst(player, name, ends)
 			end
 		end)
@@ -359,12 +363,16 @@ local function onUse(player: Player, name: unknown, origin: unknown, direction: 
 	end
 end
 
--- Takes away every dart that is stuck in the town, and every grenade in the air.
-function UtilityService.clear()
-	era += 1
+-- Takes away every dart that is stuck in the town and every grenade in the air that one of `owners` threw.
+function UtilityService.clear(owners: { any })
 	local out: { [Device]: true } = {}
+	for _, owner in owners do
+		eras[owner] = (eras[owner] or 0) + 1
+	end
 	for _, device in devices do
-		out[device] = true
+		if table.find(owners, device.owner) then
+			out[device] = true
+		end
 	end
 	for device in out do
 		remove(device)

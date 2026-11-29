@@ -14,8 +14,18 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Config = require(ReplicatedStorage.DesertFps.Rounds.RoundConfig)
 local Words = Config.Words
-local state = ReplicatedStorage.DesertFps.Round
 local player = Players.LocalPlayer
+-- The match the player is in, as the server tells it; in none, its phase reads "lobby".
+local state = {
+	GetAttribute = function(_, name: string): any
+		local id = player:GetAttribute("Match")
+		local match = if id then ReplicatedStorage.DesertFps.Matches:FindFirstChild(tostring(id)) else nil
+		if match then
+			return match:GetAttribute(name)
+		end
+		return if name == "Phase" then "lobby" else nil
+	end,
+}
 local gui = player:WaitForChild("PlayerGui"):WaitForChild("Hud")
 
 local lines = {}

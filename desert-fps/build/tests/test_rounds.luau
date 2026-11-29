@@ -1,15 +1,18 @@
--- Test: the duel (Rounds/Rounds). Run on the SERVER of a playtest with two players (multiplayer_playtest), with
--- DevConfig.TestHooks on: it drives the running game through ServerStorage.DesertFps.DevRound and DevDamage.
--- A match has usually begun by the time a test can be started, so it calls that one off and watches the next
--- from its first moment. It takes about two minutes. Returns one line per check, each starting "ok" or "WRONG":
---   a match starts by itself: the dummies go, the arena closes, both stand at their own ends, held still
+-- Test: a match (Rounds/Rounds). Run on the SERVER of a playtest with two players (multiplayer_playtest), with
+-- DevConfig.TestHooks on: it drives the running game through ServerStorage.DesertFps.DevLobby, DevRound and
+-- DevDamage. It takes about two minutes. Returns one line per check, each starting "ok" or "WRONG":
+--   asked for, a match starts: the arena closes, both stand at their own ends, held still; the range's
+--     dummies stay
 --   the countdown ends: both are let go, and the clock runs
 --   a wall broken in a round stays broken until the round is over and stands again for the next
 --   killing one side gives the round to the other; the next round has the sides at the other ends, whole
 --   time up gives the round to whoever has more health; level, to nobody
+--   three rounds in a row that nobody wins end the match with no winner
 --   each arena of the plan closes and stands both sides inside it
---   the side that reaches RoundConfig.WinRounds wins the match, and a new match starts from nothing
--- It leaves a match running in the Market Square.
+--   the side that reaches RoundConfig.WinRounds wins the match; both are back in the lobby, and their
+--     records say who won
+--   someone who gives a match up has lost it, and is back in the lobby at once
+-- It leaves both players in the lobby.
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local ServerStorage = game:GetService("ServerStorage")
@@ -18,9 +21,20 @@ local Config = require(ReplicatedStorage.DesertFps.Rounds.RoundConfig)
 local PlanData = require(ServerStorage.DesertFps.Plan.PlanData)
 local TownBuilder = require(ServerStorage.DesertFps.Town.TownBuilder)
 local hook = ServerStorage.DesertFps.DevRound :: BindableFunction
+local lobby = ServerStorage.DesertFps.DevLobby :: BindableFunction
 local shop = ServerStorage.DesertFps.DevShop :: BindableFunction
+local profile = ServerStorage.DesertFps.DevProfile :: BindableFunction
 local damage = ServerStorage.DesertFps.DevDamage :: BindableFunction
-local state = ReplicatedStorage.DesertFps.Round
+-- The match that began last, as clients read it; in none, its phase reads "lobby".
+local state = {
+	GetAttribute = function(_, name: string): any
+		local match = hook:Invoke("state").state
+		if match then
+			return match:GetAttribute(name)
+		end
+		return if name == "Phase" then "lobby" else nil
+	end,
+}
 
 local lines = {}
 local function check(right: boolean, what: string)
@@ -31,7 +45,7 @@ local function phase(): string
 	return state:GetAttribute("Phase")
 end
 
--- Waits until the duel is in that phase (of that round, if given). False if it is not within `most` seconds.
+-- Waits until the match is in that phase (of that round, if given). False if it is not within `most` seconds.
 local function reach(name: string, most: number, round: number?): boolean
 	local ends = os.clock() + most
 	while os.clock() < ends do
@@ -63,19 +77,6 @@ local function healthOf(player: Player): number
 	return if humanoid then humanoid.Health else 0
 end
 
--- The players of each side, by the attribute clients read.
-local function sides(): (Player?, Player?)
-	local a, b
-	for _, player in Players:GetPlayers() do
-		if player:GetAttribute("Team") == "A" then
-			a = player
-		elseif player:GetAttribute("Team") == "B" then
-			b = player
-		end
-	end
-	return a, b
-end
-
 -- Which spawn cells of an arena a player stands on, "a" or "b"; nil if neither.
 local function endOf(player: Player, arena: string): string?
 	local root = rootOf(player)
@@ -103,26 +104,47 @@ local function inside(player: Player, arena: string): boolean
 	return root ~= nil and root.Position.X > lo.X and root.Position.X < hi.X and root.Position.Z > lo.Z and root.Position.Z < hi.Z
 end
 
-if #Players:GetPlayers() < 2 * Config.TeamSize then
-	return "WRONG  needs two players: run it in a multiplayer playtest"
+-- Whether both players are in the lobby with a living body, within `most` seconds.
+local function inLobby(most: number): boolean
+	local ends = os.clock() + most
+	while os.clock() < ends do
+		local told = lobby:Invoke("state")
+		local all = #told.matches == 0
+		for _, player in Players:GetPlayers() do
+			all = all and told.players[player.Name] == "lobby" and healthOf(player) > 0
+		end
+		if all then
+			return true
+		end
+		task.wait(0.1)
+	end
+	return false
 end
 
--- 1. A match starts by itself.
-if phase() == "ready" then
-	shop:Invoke("ready")
+local everyone = Players:GetPlayers()
+if #everyone < 2 then
+	return "WRONG  needs two players: run it in a multiplayer playtest"
 end
-check(reach("fight", 60), "with two players a match was started without being asked")
-hook:Invoke("restart")
-check(reach("ready", 30, 1), "called off, the next match starts: round 1 is at its countdown")
-local a, b = sides()
-if not (a and b) then
-	return table.concat(lines, "\n") .. "\nWRONG  no player is on side A or B"
+local a, b = everyone[1], everyone[2]
+local function record(player: Player): any
+	return profile:Invoke("state", player).record
 end
+
+-- 1. Asked for, a match starts.
+for _, m in lobby:Invoke("state").matches do
+	lobby:Invoke("calloff", m.id)
+end
+check(inLobby(30), "both players are in the lobby, with bodies")
+local dummies = #workspace.Dummies:GetChildren()
+local before = { a = record(a), b = record(b) }
+lobby:Invoke("duel", { a }, { b }, "market")
+check(reach("ready", 30, 1), "asked for, a match starts: round 1 is at its countdown")
+check(a:GetAttribute("Team") == "A" and b:GetAttribute("Team") == "B" and a:GetAttribute("Match") == hook:Invoke("state").id, "each carries their side and the match")
 local told = hook:Invoke("state")
 check(told.arena == "market" and state:GetAttribute("Arena") == "Market Square", `it is fought in the Market Square ({told.arena})`)
-check(#workspace.Dummies:GetChildren() == 0, "the practice dummies are gone")
+check(#workspace.Dummies:GetChildren() == dummies and dummies > 0, `the range's {dummies} dummies stay`)
 local walls, curtains = 0, 0
-for _, part in workspace.Arena:GetChildren() do
+for _, part in workspace.Arena.market:GetChildren() do
 	if part.Name == "Wall" then
 		walls += 1
 		check(part.CanCollide and not part.CanQuery and part.Transparency == 1 and math.max(part.Size.X, part.Size.Z) >= 319,
@@ -172,7 +194,7 @@ check(pieceAt(brokenAt) == nil, "a wall shot to nothing is down")
 check((pieceAt(crackedAt) :: Instance):GetAttribute("Health") < full, "a wall shot at is damaged")
 
 -- 4. Killing B gives the round to A.
-hook:Invoke("hurt", b, 1000)
+check(hook:Invoke("hurt", b, 1000, a) > 0, "A's shot takes B's health")
 check(reach("over", 2, 1), "with B dead the round is over")
 check(state:GetAttribute("Winner") == "A" and state:GetAttribute("Reason") == "kill", "the round is A's, by a kill")
 check(state:GetAttribute("ScoreA") == 1 and state:GetAttribute("ScoreB") == 0, "the score is 1 : 0")
@@ -199,44 +221,62 @@ check(reach("over", 3, 3), "round 3 runs out of time with nobody hurt")
 check(state:GetAttribute("Winner") == "" and state:GetAttribute("Reason") == "draw", "it is nobody's")
 check(state:GetAttribute("ScoreA") == 1 and state:GetAttribute("ScoreB") == 1, "the score is still 1 : 1")
 
--- 6. Every arena of the plan: one round in each.
-local tour = { "teahouse", "dyeworks", "cistern", "courtyard" }
-hook:Invoke("arenas", tour, 1)
-local seen: { [string]: boolean } = {}
-for index = 1, #tour do
-	local round = 3 + index
-	reach("ready", Config.After + 20, round)
-	local arena = hook:Invoke("state").arena
-	seen[arena] = true
-	a, b = sides()
-	local ends = { endOf(a :: Player, arena), endOf(b :: Player, arena) }
-	check(
-		ends[1] ~= nil and ends[2] ~= nil and ends[1] ~= ends[2] and inside(a :: Player, arena) and inside(b :: Player, arena),
-		`{arena}: closed by {#workspace.Arena:GetChildren() - 1} walls and curtains, the sides at ends {ends[1]} and {ends[2]}`
-	)
+-- 6. Three rounds in a row that nobody wins end the match.
+for round = 4, 1 + Config.Draws do
 	fight(round)
 	hook:Invoke("clock", 0.3)
 	reach("over", 3, round)
 end
-local unseen = {}
-for _, name in tour do
-	if not seen[name] then
-		table.insert(unseen, name)
-	end
-end
-check(#unseen == 0, `a round was stood in each of the four other arenas ({#unseen} missed)`)
-hook:Invoke("arenas", { "market" }, 2)
+fight(2 + Config.Draws)
+hook:Invoke("clock", 0.3)
+check(reach("done", 4), `after {Config.Draws} rounds in a row that nobody won the match is over`)
+check(state:GetAttribute("Winner") == "" and state:GetAttribute("Reason") == "draw", "with no winner")
+check(inLobby(Config.MatchAfter + 15), "and both are back in the lobby")
+check(record(a).draws == before.a.draws + 1 and record(a).rating == before.a.rating, "it is a draw in the record, and between equals the rating stays")
 
--- 7. The match is won at WinRounds, and a new one starts from nothing.
-fight(8)
+-- 7. Every other arena of the plan: a match is stood in each, and called off.
+local kept = record(a)
+for _, arena in { "teahouse", "dyeworks", "cistern", "courtyard" } do
+	lobby:Invoke("duel", { a }, { b }, arena)
+	reach("ready", 30, 1)
+	local ends = { endOf(a, arena), endOf(b, arena) }
+	check(
+		ends[1] ~= nil and ends[2] ~= nil and ends[1] ~= ends[2] and inside(a, arena) and inside(b, arena),
+		`{arena}: closed by {#workspace.Arena[arena]:GetChildren() - 1} walls and curtains, the sides at ends {ends[1]} and {ends[2]}`
+	)
+	hook:Invoke("restart")
+	inLobby(20)
+end
+local after = record(a)
+check(after.draws == kept.draws and after.xp == kept.xp and after.rating == kept.rating and after.losses == kept.losses, "a match that is called off changes no record")
+
+-- 8. The match is won at WinRounds: both are back in the lobby, and their records say who won.
+before = { a = record(a), b = record(b) }
+lobby:Invoke("duel", { a }, { b }, "market")
+fight(1)
 hook:Invoke("score", Config.WinRounds - 1, 1)
-hook:Invoke("hurt", b, 1000)
+hook:Invoke("hurt", b, 1000, a)
 check(reach("done", 2), "the round that takes A to the rounds to win ends the match")
 check(state:GetAttribute("Winner") == "A" and state:GetAttribute("ScoreA") == Config.WinRounds, `A wins it {state:GetAttribute("ScoreA")} : {state:GetAttribute("ScoreB")}`)
-check(reach("ready", Config.MatchAfter + 20, 1), "a new match comes to the countdown of its round 1")
-check(state:GetAttribute("ScoreA") == 0 and state:GetAttribute("ScoreB") == 0, "from 0 : 0")
-a, b = sides()
-check(a ~= nil and b ~= nil and healthOf(a :: Player) == 100 and healthOf(b :: Player) == 100, "with both sides whole")
-check(hook:Invoke("state").arena == "market", "in the Market Square")
+check(inLobby(Config.MatchAfter + 15), "both are back in the lobby, with bodies")
+check(a:GetAttribute("Team") == nil and a:GetAttribute("Match") == nil and #workspace.Arena:GetChildren() == 0, "on no side, and the arena is open")
+local nowA, nowB = record(a), record(b)
+check(nowA.wins == before.a.wins + 1 and nowB.losses == before.b.losses + 1, "the record: a win for A, a loss for B")
+check(nowA.rating > before.a.rating and nowB.rating < before.b.rating, `the rating: A {before.a.rating} to {nowA.rating}, B {before.b.rating} to {nowB.rating}`)
+check(nowA.streak == before.a.streak + 1 and nowB.streak == 0, `A has won {nowA.streak} in a row, B none`)
+check(nowA.kills == before.a.kills + 1 and nowB.deaths == before.b.deaths + 1 and nowA.xp > before.a.xp, "the kill, the death and the experience are counted")
+check(a:GetAttribute("Streak") == nowA.streak and a:GetAttribute("Rating") == nowA.rating, "and everyone can read it of A")
+
+-- 9. Giving a match up loses it.
+before = { a = record(a), b = record(b) }
+lobby:Invoke("duel", { a }, { b }, "market")
+fight(1)
+lobby:Invoke("leave", b)
+task.wait(0.5)
+check(lobby:Invoke("state").players[b.Name] == "lobby", "B gives the match up and is in the lobby at once")
+check(reach("done", 3), "the match is over")
+check(state:GetAttribute("Winner") == "A" and state:GetAttribute("Reason") == "left", "it is A's: the opponent left")
+check(inLobby(Config.MatchAfter + 15), "A is back in the lobby too")
+check(record(b).losses == before.b.losses + 1 and record(a).wins == before.a.wins + 1, "it is a loss for B and a win for A")
 
 return table.concat(lines, "\n")
