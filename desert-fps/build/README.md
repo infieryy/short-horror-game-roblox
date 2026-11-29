@@ -27,7 +27,7 @@ The place can be rebuilt from an empty baseplate by running these in order, in S
 
 `tests/test_collapse.luau` runs on the server during a playtest, with `DevConfig.TestHooks` on. It shoots out the ground walls of one end of the Captain's House and all of the Watchtower's and returns how many pieces are left standing (49 of 72, and 2 of 68).
 
-`tests/test_weapons.luau` runs on the client during a playtest, with `DevConfig.TestHooks` and `DevConfig.Dummies` on. It shoots the target dummies with the rifle and the pistol and returns six checks that should all start "ok".
+`tests/test_weapons.luau` runs on the client during a playtest, with `DevConfig.TestHooks` and `DevConfig.Dummies` on. It shoots the target dummies with the rifle and the pistol, then changes weapon 30 times and counts the frames in which the weapon in the player's own hand is drawn beside the one in front of the camera, and returns seven checks that should all start "ok".
 
 `tests/test_attachments.luau` runs on the client during a playtest, with `DevConfig.TestHooks` on, from the spawn. It fits every attachment on the rifle and the pistol and returns 38 checks that should all start "ok": the numbers each one changes, what is refused, the magazine's rounds, the compensator's climb, every sight on the line of sight, the laser's dot and beam. It takes 80 seconds, longer than one MCP call may run: start it in a `task.spawn` and read the result from `shared` afterwards.
 

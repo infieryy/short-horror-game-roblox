@@ -15322,20 +15322,18 @@ remote("Marks").OnClientEvent:Connect(function(left: { Penetration.Mark })
 end)
 
 -- The player's own body is unseen in first person, but a tool in its hand is not: the weapon would show twice.
+-- A tool's parts reach this client after the tool itself, some of them frames later, so each is hidden as it
+-- arrives: hiding what the tool holds when it is added misses most of them.
 local function hideHeld(character: Model)
-	local function hide(tool: Instance)
-		if tool:IsA("Tool") then
-			for _, part in tool:GetDescendants() do
-				if part:IsA("BasePart") then
-					part.LocalTransparencyModifier = 1
-				end
-			end
+	local function hide(part: Instance)
+		if part:IsA("BasePart") and part:FindFirstAncestorWhichIsA("Tool") then
+			part.LocalTransparencyModifier = 1
 		end
 	end
-	for _, child in character:GetChildren() do
-		hide(child)
+	for _, each in character:GetDescendants() do
+		hide(each)
 	end
-	character.ChildAdded:Connect(hide)
+	character.DescendantAdded:Connect(hide)
 end
 
 local function onCharacter(character: Model)

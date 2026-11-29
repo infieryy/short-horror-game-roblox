@@ -1224,6 +1224,21 @@ The owner, asked what was left round a match: "I want to make the surrounding st
 - The pads' signs and the board were looked at from the spawn only. The camp was not walked round in person.
 - The other "Not done" lists above still hold where they speak of a match itself.
 
+### The weapon drawn twice (2026-11-29)
+
+The owner: "sometimes, the gun will be duplicated during a match and youll see two guns and its offputting".
+
+**The cause.** A player sees the weapon in front of their camera (`Client/Viewmodel`); the one everyone else sees is a Tool in their body's hand, which their own screen must not draw. `WeaponClient` hid the Tool's parts when the Tool was added to the body. But a Tool's parts reach a client after the Tool itself, some of them frames later: what was hidden was whatever had arrived by then, often nothing. Every draw of a weapon makes a new Tool (a switch, a new round, a fitting), so every one was a chance.
+
+**Seen** in a bot's match, place version 122, changing weapon 40 times: the Tool held 0, 10, 13 or 17 of its 26 parts when it was added, and a part of it was drawn in 76 of 205 frames.
+
+**The fix.** `hideHeld` in `WeaponClient.client.luau` hides each part of a Tool as it arrives (`character.DescendantAdded`), not what the Tool holds when it is added.
+
+**Tested**, place version 123.
+- `build/tests/test_weapons.luau` has a seventh check: it changes weapon 30 times and counts the frames in which a part of the player's own Tool is drawn. Before the fix: 32. After: 0, and the other six ok.
+- In a bot's match, 60 changes: three Tools arrived empty, and nothing of them was drawn in 512 frames.
+- Not seen by a person in a match with another person. What another player sees of the weapon was not changed.
+
 ### Job 0: set up
 1. Check out branch `claude/stoic-faraday-5tm9kr` and pull.
 2. Read `desert-fps/README.md`, `plan/PLAN.md` and `assets/README.md`.
