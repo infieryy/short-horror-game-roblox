@@ -51,6 +51,9 @@ function Bodies.stand(who: any, at: CFrame?, hold: boolean?): Model?
 		end
 		root.Anchored = hold == true
 		character:PivotTo(at * CFrame.new(0, humanoid.HipHeight + root.Size.Y / 2 + HOVER, 0))
+		-- A player looks where their camera does, not where their body was turned: their screen turns the
+		-- camera this way when it reads this (Client/RoundClient).
+		character:SetAttribute("Facing", at.LookVector)
 	end
 	return character
 end

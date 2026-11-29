@@ -118,7 +118,7 @@ function LobbyBuilder.build(): number
 			local post = part("Sign", Vector3.one, at, pad(mark.mode))
 			local gui = Instance.new("BillboardGui")
 			gui.Name = "Sign"
-			gui.Size = UDim2.fromScale(14, 4.2)
+			gui.Size = UDim2.fromScale(Config.Sign.X, Config.Sign.Y)
 			gui.MaxDistance = 160
 			gui.LightInfluence = 0
 			gui.Adornee = post

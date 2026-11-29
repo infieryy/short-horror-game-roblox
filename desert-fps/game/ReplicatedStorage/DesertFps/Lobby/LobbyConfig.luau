@@ -43,6 +43,13 @@ return {
 		Rows = 10,
 	},
 
+	-- On the screen, in pixels under the line at the top: the player's level and rank (Card), and what their
+	-- last match did to their record (Summary), which stays up for Time.
+	Card = 96,
+	Summary = { Below = 150, Time = 12 },
+	-- A pad's sign: how wide and high it is, in studs.
+	Sign = Vector2.new(22, 6.6),
+
 	-- A name over every head in the lobby: how far it is seen, and how high over the head it floats.
 	Plate = { Distance = 90, Above = 2.6, Width = 220, Height = 54 },
 

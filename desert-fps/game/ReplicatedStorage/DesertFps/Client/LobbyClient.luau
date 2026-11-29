@@ -336,7 +336,7 @@ local function showSummary(told: { [string]: any })
 		add(string.format(words.Streak, told.streak), HudConfig.Accent)
 	end
 	summary.Visible = true
-	summaryUntil = os.clock() + 12
+	summaryUntil = os.clock() + Config.Summary.Time
 end
 
 -- `hud` is the display (its `gui` is scaled to the screen). `changed` is called when the line at the top
@@ -345,10 +345,11 @@ function LobbyClient.start(hud: any, changed: () -> ())
 	refresh = changed
 	local gui: ScreenGui = hud.gui
 
-	-- The player's level and rank, top left; the keys, along the bottom.
-	card = Hud.label(gui, HudConfig.Small, HudConfig.Font, Enum.TextXAlignment.Left)
+	-- The player's level and rank, under the line at the top; the keys, along the bottom.
+	card = Hud.label(gui, HudConfig.Small, HudConfig.Font, Enum.TextXAlignment.Center)
 	card.Name = "ProfileCard"
-	card.Position = UDim2.fromOffset(HudConfig.Edge, HudConfig.Duel.Top)
+	card.AnchorPoint = Vector2.new(0.5, 0)
+	card.Position = UDim2.new(0.5, 0, 0, HudConfig.Duel.Top + Config.Card)
 	card.TextColor3 = HudConfig.Accent
 	hint = Hud.label(gui, HudConfig.Small, HudConfig.CaptionFont, Enum.TextXAlignment.Center)
 	hint.Name = "LobbyHint"
@@ -358,7 +359,7 @@ function LobbyClient.start(hud: any, changed: () -> ())
 	summary = Instance.new("Frame")
 	summary.Name = "Summary"
 	summary.AnchorPoint = Vector2.new(0.5, 0)
-	summary.Position = UDim2.new(0.5, 0, 0, HudConfig.Duel.Top + 110)
+	summary.Position = UDim2.new(0.5, 0, 0, HudConfig.Duel.Top + Config.Summary.Below)
 	summary.AutomaticSize = Enum.AutomaticSize.XY
 	summary.BackgroundColor3 = HudConfig.Shade
 	summary.BackgroundTransparency = Menu.Panel

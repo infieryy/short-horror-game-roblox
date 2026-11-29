@@ -53,6 +53,12 @@ The place can be rebuilt from an empty baseplate by running these in order, in S
 
 `tests/test_bot.luau` runs on the server during a playtest, alone in practice, with `DevConfig.TestHooks` on. It has two bots fight a round and returns 19 checks that should all start "ok": they are drawn into a match, buy, leave their spawns, shoot, the round is decided and paid, and they are gone when called off. Up to three minutes: start it in a `task.spawn`.
 
+`13_build_lobby.luau` builds the lobby (Workspace.Lobby) from `assets/buildings/lobby.py`; run it in edit mode after the modules are installed.
+
+**Since the lobby (2026-11-29):** nobody is in the town by default. The tests that say "alone in practice" need `ServerStorage.DesertFps.DevLobby:Invoke("town", true)` run on the server first. The two-player tests start their own matches.
+
+`tests/test_lobby.luau` runs on the server of a playtest with two players. It drives the pads, the line, two matches at once, watching, a bot's pad and two on a side through `DevLobby`, and returns 43 checks that should all start "ok". About a minute and a half: start it in a `task.spawn`.
+
 `pack_tests.py` packs every `tests/test_*.luau` into `out/Tests.rbxmx` as modules, so a test can be run without pasting it: import the file into ReplicatedStorage of the running server of a playtest and `require` the test on the side it runs on.
 
 `tests/measure_views.luau` runs on the client during a playtest. It stands the player at seven viewpoints and returns draw calls, triangles on screen, drawing time and frames a second for each. Set the graphics level by hand first.

@@ -197,6 +197,27 @@ local function watch(camera: Camera)
 	end
 end
 
+-- A body the server has stood somewhere says which way it was turned (its attribute "Facing", ServerStorage
+-- Rounds/Bodies): the camera is turned that way, or the player would look wherever they last did.
+local function face(character: Model, camera: Camera)
+	local function turn()
+		local facing = character:GetAttribute("Facing")
+		if typeof(facing) ~= "Vector3" then
+			return
+		end
+		-- More than once: the camera is still settling on the new body when this is first read.
+		for _ = 1, Config.Facing.Turns do
+			if player.Character ~= character then
+				return
+			end
+			camera.CFrame = CFrame.lookAlong(camera.CFrame.Position, facing)
+			task.wait(Config.Facing.TurnGap)
+		end
+	end
+	character:GetAttributeChangedSignal("Facing"):Connect(turn)
+	task.spawn(turn)
+end
+
 -- Draws it again: what one of the lines says has changed.
 function RoundClient.refresh()
 	if hud then
@@ -220,6 +241,12 @@ function RoundClient.start(display: any, camera: Camera, lines: { ready: (() -> 
 		player:GetAttributeChangedSignal(name):Connect(follow)
 	end
 	follow()
+	player.CharacterAdded:Connect(function(character)
+		face(character, camera)
+	end)
+	if player.Character then
+		face(player.Character, camera)
+	end
 
 	RunService.Heartbeat:Connect(function()
 		if state and state.Parent == nil then

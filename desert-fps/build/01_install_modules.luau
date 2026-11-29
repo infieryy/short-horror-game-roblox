@@ -2390,7 +2390,7 @@ local function showSummary(told: { [string]: any })
 		add(string.format(words.Streak, told.streak), HudConfig.Accent)
 	end
 	summary.Visible = true
-	summaryUntil = os.clock() + 12
+	summaryUntil = os.clock() + Config.Summary.Time
 end
 
 -- `hud` is the display (its `gui` is scaled to the screen). `changed` is called when the line at the top
@@ -2399,10 +2399,11 @@ function LobbyClient.start(hud: any, changed: () -> ())
 	refresh = changed
 	local gui: ScreenGui = hud.gui
 
-	-- The player's level and rank, top left; the keys, along the bottom.
-	card = Hud.label(gui, HudConfig.Small, HudConfig.Font, Enum.TextXAlignment.Left)
+	-- The player's level and rank, under the line at the top; the keys, along the bottom.
+	card = Hud.label(gui, HudConfig.Small, HudConfig.Font, Enum.TextXAlignment.Center)
 	card.Name = "ProfileCard"
-	card.Position = UDim2.fromOffset(HudConfig.Edge, HudConfig.Duel.Top)
+	card.AnchorPoint = Vector2.new(0.5, 0)
+	card.Position = UDim2.new(0.5, 0, 0, HudConfig.Duel.Top + Config.Card)
 	card.TextColor3 = HudConfig.Accent
 	hint = Hud.label(gui, HudConfig.Small, HudConfig.CaptionFont, Enum.TextXAlignment.Center)
 	hint.Name = "LobbyHint"
@@ -2412,7 +2413,7 @@ function LobbyClient.start(hud: any, changed: () -> ())
 	summary = Instance.new("Frame")
 	summary.Name = "Summary"
 	summary.AnchorPoint = Vector2.new(0.5, 0)
-	summary.Position = UDim2.new(0.5, 0, 0, HudConfig.Duel.Top + 110)
+	summary.Position = UDim2.new(0.5, 0, 0, HudConfig.Duel.Top + Config.Summary.Below)
 	summary.AutomaticSize = Enum.AutomaticSize.XY
 	summary.BackgroundColor3 = HudConfig.Shade
 	summary.BackgroundTransparency = Menu.Panel
@@ -2820,6 +2821,27 @@ local function watch(camera: Camera)
 	end
 end
 
+-- A body the server has stood somewhere says which way it was turned (its attribute "Facing", ServerStorage
+-- Rounds/Bodies): the camera is turned that way, or the player would look wherever they last did.
+local function face(character: Model, camera: Camera)
+	local function turn()
+		local facing = character:GetAttribute("Facing")
+		if typeof(facing) ~= "Vector3" then
+			return
+		end
+		-- More than once: the camera is still settling on the new body when this is first read.
+		for _ = 1, Config.Facing.Turns do
+			if player.Character ~= character then
+				return
+			end
+			camera.CFrame = CFrame.lookAlong(camera.CFrame.Position, facing)
+			task.wait(Config.Facing.TurnGap)
+		end
+	end
+	character:GetAttributeChangedSignal("Facing"):Connect(turn)
+	task.spawn(turn)
+end
+
 -- Draws it again: what one of the lines says has changed.
 function RoundClient.refresh()
 	if hud then
@@ -2843,6 +2865,12 @@ function RoundClient.start(display: any, camera: Camera, lines: { ready: (() -> 
 		player:GetAttributeChangedSignal(name):Connect(follow)
 	end
 	follow()
+	player.CharacterAdded:Connect(function(character)
+		face(character, camera)
+	end)
+	if player.Character then
+		face(player.Character, camera)
+	end
 
 	RunService.Heartbeat:Connect(function()
 		if state and state.Parent == nil then
@@ -3774,6 +3802,13 @@ return {
 		Rows = 10,
 	},
 
+	-- On the screen, in pixels under the line at the top: the player's level and rank (Card), and what their
+	-- last match did to their record (Summary), which stays up for Time.
+	Card = 96,
+	Summary = { Below = 150, Time = 12 },
+	-- A pad's sign: how wide and high it is, in studs.
+	Sign = Vector2.new(22, 6.6),
+
 	-- A name over every head in the lobby: how far it is seen, and how high over the head it floats.
 	Plate = { Distance = 90, Above = 2.6, Width = 220, Height = 54 },
 
@@ -3964,7 +3999,9 @@ return {
 	-- Which way a side faces at its spawn: of Ways directions round the spot, the one it can see furthest
 	-- along at eye height (Eye studs above the street), inside the arena. Facing the middle of the arena put
 	-- the west side of the Market Square a stride from a house wall.
-	Facing = { Ways = 16, Eye = 5.5, Far = 200 },
+	-- The player's camera is turned the same way when their body is stood there: Turns times, TurnGap apart,
+	-- because the camera is still settling on the new body at first.
+	Facing = { Ways = 16, Eye = 5.5, Far = 200, Turns = 4, TurnGap = 0.1 },
 	-- Someone who watches a match has no body and looks down on the arena from this high, this far back from
 	-- its middle (as a share of its shorter side).
 	Bench = { Height = 90, Back = 0.9 },
@@ -10139,11 +10176,8 @@ local function setTown(on: boolean)
 	end
 	town = on
 	Structure.setRebuild(if on then dev.RebuildSeconds else nil)
-	local spots = table.clone(rangeSpots)
-	if on and dev.Dummies then
-		table.move(dev.Dummies, 1, #dev.Dummies, #spots + 1, spots)
-	end
-	Dummies.start(spots)
+	-- The town's dummies in place of the range's: a test finds the ones it shoots at by looking.
+	Dummies.start(if on and dev.Dummies then dev.Dummies else rangeSpots)
 	for _, player in Players:GetPlayers() do
 		local at = where[player]
 		if at == "lobby" or at == "town" then
@@ -10525,7 +10559,7 @@ function LobbyBuilder.build(): number
 			local post = part("Sign", Vector3.one, at, pad(mark.mode))
 			local gui = Instance.new("BillboardGui")
 			gui.Name = "Sign"
-			gui.Size = UDim2.fromScale(14, 4.2)
+			gui.Size = UDim2.fromScale(Config.Sign.X, Config.Sign.Y)
 			gui.MaxDistance = 160
 			gui.LightInfluence = 0
 			gui.Adornee = post
@@ -12186,6 +12220,9 @@ function Bodies.stand(who: any, at: CFrame?, hold: boolean?): Model?
 		end
 		root.Anchored = hold == true
 		character:PivotTo(at * CFrame.new(0, humanoid.HipHeight + root.Size.Y / 2 + HOVER, 0))
+		-- A player looks where their camera does, not where their body was turned: their screen turns the
+		-- camera this way when it reads this (Client/RoundClient).
+		character:SetAttribute("Facing", at.LookVector)
 	end
 	return character
 end

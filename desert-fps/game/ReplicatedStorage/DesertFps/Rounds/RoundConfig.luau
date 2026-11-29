@@ -41,7 +41,9 @@ return {
 	-- Which way a side faces at its spawn: of Ways directions round the spot, the one it can see furthest
 	-- along at eye height (Eye studs above the street), inside the arena. Facing the middle of the arena put
 	-- the west side of the Market Square a stride from a house wall.
-	Facing = { Ways = 16, Eye = 5.5, Far = 200 },
+	-- The player's camera is turned the same way when their body is stood there: Turns times, TurnGap apart,
+	-- because the camera is still settling on the new body at first.
+	Facing = { Ways = 16, Eye = 5.5, Far = 200, Turns = 4, TurnGap = 0.1 },
 	-- Someone who watches a match has no body and looks down on the arena from this high, this far back from
 	-- its middle (as a share of its shorter side).
 	Bench = { Height = 90, Back = 0.9 },

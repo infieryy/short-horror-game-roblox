@@ -535,11 +535,8 @@ local function setTown(on: boolean)
 	end
 	town = on
 	Structure.setRebuild(if on then dev.RebuildSeconds else nil)
-	local spots = table.clone(rangeSpots)
-	if on and dev.Dummies then
-		table.move(dev.Dummies, 1, #dev.Dummies, #spots + 1, spots)
-	end
-	Dummies.start(spots)
+	-- The town's dummies in place of the range's: a test finds the ones it shoots at by looking.
+	Dummies.start(if on and dev.Dummies then dev.Dummies else rangeSpots)
 	for _, player in Players:GetPlayers() do
 		local at = where[player]
 		if at == "lobby" or at == "town" then

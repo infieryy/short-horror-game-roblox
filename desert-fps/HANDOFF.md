@@ -1015,7 +1015,7 @@ Asked what to build next, the owner was offered the 1v1 round loop with two defa
 **Decisions made without the owner. Say if any should change.**
 - The countdown is 5 s, a round 90 s, the result shows 4 s, a match result 8 s.
 - The sides change ends every round, because the town is not mirrored.
-- After a match the same two play again. There is no lobby, no queue screen and no matchmaking.
+- After a match the same two play again. There is no lobby, no queue screen and no matchmaking. (Since: there is a lobby, pads and a line; see "The lobby, several matches at once, records".)
 - Only the Market Square is in the rotation, as offered. The other four arenas close and spawn correctly (the test stands a round in each) and nobody has fought in them. `RoundConfig.Arenas` takes them: `{ "market", "teahouse", "dyeworks", "cistern", "courtyard" }` moves the duel on every `RoundsEach` (2) rounds.
 - The curtain is a flat see-through turquoise slab, not a painted piece. At 0.72 see-through it could not be made out; it is 0.45.
 
@@ -1166,6 +1166,63 @@ The owner: "Can you make the game public on roblox for 16+?"
 **Since (same day).** The owner published the place from Studio themselves ("Nah I did it thanks tho") and gave it a description, "A shooter game test". Read back afterwards: still `PRIVATE`, the rating now `AGE_RATING_UNSPECIFIED`, server size still 50, phone, tablet and VR still on. So what is left is the questionnaire, the switch to public, and the three settings the owner has not answered about.
 
 **Not known.** The game has never run outside Studio.
+
+### The lobby, several matches at once, records (2026-11-29)
+
+The owner, asked what was left round a match: "I want to make the surrounding stuff around the match like rivals. Build everything in the surrounding architecture". Taken from Rivals: what stands round a match there (a lobby to stand in, pads and a line to ask for a match, several matches going at once, a level, a rating with ranks, wins in a row shown over a head, a board of top players, watching). Nothing of its names, looks or numbers was copied.
+
+**The outcome.** A player joins into a camp outside the town's south gate, the lobby. From there:
+
+| | |
+|---|---|
+| Ask for a match | Stand on a pad (two plates: who stands on which is on which side; it counts 3 s once both are full, and stepping off stops it), or M, PLAY, FIND A MATCH (the first to ask are matched). 1 v 1, 2 v 2, and a plate to duel a bot, whose skill (easy, normal, hard) is picked in the menu |
+| The match | As before: buy, countdown, fight, first to 7, in one arena of the town from its first round to its last. Three rounds in a row that nobody wins end it with no winner |
+| Several at once | The Tea House and the Cistern Hall share no ground, nor do the Courtyard House and the Dye Works: two matches go on at once. A third pair is matched and waits in the lobby ("WAITING FOR A FREE ARENA") for the first that is free. The Market Square crosses all four and is played only while nothing else is |
+| After it | Both stand in the lobby again, and a panel says what it did to their record |
+| The record | Saved between visits: wins, losses, kills, deaths, wins in a row and the best run, a rating (1000 to start, moved by every match against people, 16 between equals) with a rank (Copper, Bronze, Silver, Gold, Turquoise, Obsidian, Sun), experience and a level. Against a bot only experience counts, half |
+| Seen of others | A name over every head in the lobby with level, rank and wins in a row; Roblox's player list (wins, run, rating); a board of the top ten on a wall of the camp, and in the menu |
+| Watching | M, WATCH lists the matches going on; one click and the player looks down on its arena. E the next, Q the one before, X back to the lobby |
+| Giving up | M, GIVE UP THE MATCH: it is lost there and then, and so is a match someone leaves the game from |
+| The range | The east side of the camp: three dummies on the sand. In the lobby everyone has every weapon and can hurt nobody |
+
+**How it is made.**
+- `Lobby/Lobby.luau` (server) decides who is where and who fights whom; `Lobby/LobbyConfig.luau` (shared) is its modes, keys, times and words. `Rounds/Rounds.luau` no longer has a line of players, practice or a bench: `Rounds.play({ a, b, arena, mode })` plays one match to its end and returns how it went, and several run at once. `Rounds/Bodies.luau` gives out bodies for both.
+- **Nothing of a match is shared with another.** Each has its own state (`ReplicatedStorage.DesertFps.Matches.<id>`, the attributes `Round` used to carry; a duelist carries `Match` and `Team`), its own shop counter (`Shop.begin(match, players)`), its own closed arena (`Arena.close(key)` for each), its own safe weapons (`WeaponService.setSafe(who, on)`), and stands up only its own part of the town (`Structure.restore(inside)`, `UtilityService.clear(owners)`).
+- **`Combat/Fights.luau` says what one fighter is to another**: self, foe, friend, open (a dummy) or apart (another match, the lobby). Damage, a flash, a dart and the list of kills all ask it. So a stray shot does nothing to the match next door or to the lobby, and two on a side cannot hurt each other.
+- `Profile/Profile.luau` (server) keeps the records in a data store (`Profiles_v1`, and `Rating_v1` for the board); `Profile/ProfileConfig.luau` is what everything is worth; `Profile/Progress.luau` turns experience into a level and a rating into a rank on both sides. A record that could not be read is never written: the player is told, and plays the visit on a fresh one. Studio uses stores of its own (`_studio`).
+- The camp is a recipe like any building, `assets/buildings/lobby.py` (278 pieces, 48,544 triangles; `python -m buildings.lobby`), with marks for what is not a piece (plates, signs, spawns, dummies, the board). `Lobby/LobbyBuilder.luau` stands it and makes those (`build/13_build_lobby.luau`); nothing in it breaks. `LobbyConfig.Place.Origin` is where.
+- The screen: `Client/LobbyClient.luau` (the line at the top, the keys, the menu, the panel after a match), `Client/RoundClient.luau` (one match of several; a mark over a teammate; through a living teammate's eyes when down).
+- **Practising in the town is now a test's**: `DevLobby:Invoke("town", true)` on the server puts everyone at the old practice spawn with the town's dummies, as the game was before. The tests that were "alone in practice" need it first.
+
+**Tested** in Studio, place version 122.
+- `build/tests/test_lobby.luau`, two players: 43 of 43 (the pads, the line, two matches at once and a third waiting, a shot from outside a match, watching, the bot's pad, two on a side).
+- `test_rounds.luau`, two players, rewritten: 56 of 56 (a match in every arena, the draws that end one, the records and ratings after a win, a loss and giving up).
+- `test_shop.luau`: 51 of 51. `test_duel_screen.luau` on both clients, beside a round played slowly by hand (it wants a slower round than test_shop plays): 10 of 10 on each.
+- Backup: `backups/fps_lobby_records_scripts_kit_lobby.rbxm` (the scripts, the kit and Workspace.Lobby).
+- Everything older, after it all: `test_bot` 18 of 18 in the lobby (one check fewer than before: nobody loses their body now); and with the town test on, `test_attachments` 38, `test_weapons` 6, `test_utility` 15, `test_effects` 6, `test_sound` 17, `test_marks` 11, `test_wallbang` 15, `test_grenades` 13. Run `test_attachments` before `test_weapons`: it counts on a full magazine.
+- Alone: a bot's pad, a match lost 0 : 7, back in the lobby with the panel (looked at); two matches between bots at once, watched from above (looked at).
+- **A fault found by looking, and fixed**: a body stood at its spawn was turned the right way and the player's camera was not, so a round began looking wherever the player last had (at the town wall, in the first clip). The body now says which way it faces (`Facing`) and the screen turns the camera.
+- Looked at with two players: one sees the other's name, level, rank and run; the menu's PLAY page.
+- `recordings/fps-maxxing-lobby-loop-20261129.mp4`: from the lobby onto a pad, the count, a round, the match won, the lobby and the panel.
+
+**Decisions made without the owner. Say if any should change.**
+- The lobby is a camp outside the gate, and matches are fought in the town behind it, in the same server.
+- A server needs room for the lobby and two matches: 8 players is what this was built for. The experience still says 50.
+- Ranks, the rating's numbers, what experience is worth, and levels (300 for the first, 100 more each) are mine.
+- Bot matches move no rating and no run of wins. A draw moves a rating only between unequal players.
+- A match stays in one arena. Which one is chance.
+- The bot is "normal" unless the player picks another (it was "hard").
+
+**Not done, not verified.**
+- **Nobody has played it.** Every player so far was a script, and the two-player runs were on this PC.
+- **Saving was only seen to work inside Studio's own stores.** The live game has never loaded or saved a record.
+- More than two players, and two real matches at once with people in them, were never run: the second match in every test was bots.
+- 2 v 2 was played by two scripts against two bots for one round. A mark over a teammate and the teammate's-eye view when down are written and were not looked at. Bots are not offered as teammates or as a 2 v 2 opponent.
+- Watching is one fixed view from above. HUD numbers are hidden while watching; the kill list of the match is shown.
+- No currency, nothing to unlock, no daily tasks, no events. A level is only a number.
+- No matchmaking across servers: a player is matched with who is in their server.
+- The pads' signs and the board were looked at from the spawn only. The camp was not walked round in person.
+- The other "Not done" lists above still hold where they speak of a match itself.
 
 ### Job 0: set up
 1. Check out branch `claude/stoic-faraday-5tm9kr` and pull.
