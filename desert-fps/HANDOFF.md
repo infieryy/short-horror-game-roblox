@@ -1163,6 +1163,8 @@ The owner: "Can you make the game public on roblox for 16+?"
 
 **Not done, and why.** The dashboard needs the owner's sign-in (the built-in browser is not signed in to Roblox, and a password is not something to type for them). Publishing is a button in Studio (File, Publish to Roblox); saving does not publish. The owner was asked how to go on, and whether to set the server size to 2, the devices to computer only and a description first.
 
+**Since (same day).** The owner published the place from Studio themselves ("Nah I did it thanks tho") and gave it a description, "A shooter game test". Read back afterwards: still `PRIVATE`, the rating now `AGE_RATING_UNSPECIFIED`, server size still 50, phone, tablet and VR still on. So what is left is the questionnaire, the switch to public, and the three settings the owner has not answered about.
+
 **Not known.** The game has never run outside Studio.
 
 ### Job 0: set up
