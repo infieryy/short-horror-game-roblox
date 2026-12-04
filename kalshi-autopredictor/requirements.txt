@@ -1,0 +1,4 @@
+requests>=2.31
+cryptography>=42
+# Only needed for the API-key backend (not for the Claude Pro / Claude Code backend):
+anthropic>=2.17

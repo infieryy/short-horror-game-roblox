@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autopredictor</title>
+<style>
+  :root { --bg:#0f1115; --card:#171a21; --line:#262a33; --text:#e6e8ec; --mute:#8b919c;
+          --accent:#4f8cff; --good:#2fbf71; --bad:#e5484d; --warn:#f0a020; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:14px 20px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:2; }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  .pill { padding:3px 10px; border-radius:99px; font-size:12px; background:var(--line); color:var(--mute); }
+  .pill.good { background:#183b2a; color:var(--good); } .pill.bad { background:#3d1a1c; color:var(--bad); } .pill.warn { background:#3b2e14; color:var(--warn); }
+  .spacer { flex:1; }
+  button { background:var(--line); color:var(--text); border:1px solid #333845; border-radius:8px; padding:7px 14px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--accent); } button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.danger { background:#3d1a1c; border-color:var(--bad); color:#ffb4b6; }
+  main { padding:18px 20px; display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); max-width:1500px; margin:auto; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mute); margin:0 0 12px; }
+  .wide { grid-column:1/-1; }
+  .big { font-size:26px; font-weight:600; } .mute { color:var(--mute); } .good { color:var(--good); } .bad { color:var(--bad); }
+  .kv { display:grid; grid-template-columns:1fr auto; gap:4px 12px; }
+  .seg { display:flex; border:1px solid var(--line); border-radius:10px; overflow:hidden; margin-bottom:12px; }
+  .seg button { flex:1; border:0; border-radius:0; background:transparent; padding:9px 4px; }
+  .seg button.on { background:var(--accent); color:#fff; }
+  .seg button[data-v=degen].on { background:var(--bad); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mute); font-weight:500; }
+  input[type=number], input[type=text], select, textarea { background:#0f1115; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 7px; font:inherit; width:100%; }
+  textarea { min-height:90px; resize:vertical; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 0; border-bottom:1px solid var(--line); }
+  .row:last-child { border-bottom:0; } .row label { flex:1; } .row label.switch { flex:none; } .row .ctl { width:150px; }
+  .switch { position:relative; width:42px; height:24px; flex:none; } .switch input { opacity:0; width:0; height:0; }
+  .switch span { position:absolute; inset:0; background:var(--line); border-radius:99px; transition:.15s; cursor:pointer; }
+  .switch span:before { content:""; position:absolute; width:18px; height:18px; left:3px; top:3px; background:#fff; border-radius:50%; transition:.15s; }
+  .switch input:checked + span { background:var(--accent); } .switch input:checked + span:before { transform:translateX(18px); }
+  .sports { display:flex; flex-wrap:wrap; gap:6px; } .sports label { background:var(--line); padding:4px 10px; border-radius:99px; cursor:pointer; user-select:none; }
+  .sports input { display:none; } .sports label.on { background:var(--accent); color:#fff; }
+  .bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin:3px 0 8px; } .bar i { display:block; height:100%; background:var(--accent); }
+  .log { font:12px/1.5 ui-monospace,Menlo,monospace; max-height:340px; overflow:auto; white-space:pre-wrap; }
+  .log .warn { color:var(--warn); } .log .error { color:var(--bad); }
+  .scroll { max-height:420px; overflow:auto; }
+  .hint { font-size:12px; color:var(--mute); margin-top:6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Kalshi Autopredictor</h1>
+  <span id="pMode" class="pill"></span><span id="pRun" class="pill"></span>
+  <span id="pKalshi" class="pill"></span><span id="pClaude" class="pill"></span>
+  <span class="spacer"></span>
+  <span id="lastScan" class="mute"></span>
+  <button id="btnScan">Scan now</button>
+  <button id="btnPause"></button>
+</header>
+<main>
+  <section class="card">
+    <h2>Bankroll <span id="bankMode"></span></h2>
+    <div class="big" id="bankValue">-</div>
+    <div class="kv" style="margin-top:8px">
+      <span class="mute">Cash</span><span id="bankCash"></span>
+      <span class="mute">In open bets</span><span id="bankExp"></span>
+      <span class="mute">Today P&amp;L</span><span id="bankPnl"></span>
+    </div>
+    <div class="hint" id="bankNote"></div>
+  </section>
+
+  <section class="card">
+    <h2>Record</h2>
+    <div class="kv" id="record"></div>
+  </section>
+
+  <section class="card">
+    <h2>Claude usage (his plan)</h2>
+    <div id="usage"></div>
+  </section>
+
+  <section class="card">
+    <h2>Risk tolerance</h2>
+    <div class="seg" id="riskSeg">
+      <button data-v="conservative">Conservative</button><button data-v="balanced">Balanced</button>
+      <button data-v="aggressive">Aggressive</button><button data-v="degen">Degen</button>
+    </div>
+    <div class="scroll" style="max-height:360px"><table id="riskTable"></table></div>
+    <div class="hint">Blank = use the preset value. Type a number to override it.</div>
+    <div style="margin-top:10px;display:flex;gap:8px"><button class="primary" id="saveRisk">Save overrides</button><button id="clearRisk">Clear overrides</button></div>
+  </section>
+
+  <section class="card">
+    <h2>Controls</h2>
+    <div class="row"><label>Paper trading (no real money)</label><label class="switch"><input type="checkbox" id="dry_run"><span></span></label></div>
+    <div class="row"><label>Second opinion before betting</label><select class="ctl" id="final_model"><option value="sonnet">Sonnet</option><option value="opus">Opus (more usage)</option><option value="">Off (Haiku only)</option></select></div>
+    <div class="row"><label>Quick screen model</label><select class="ctl" id="screen_model"><option value="haiku">Haiku (cheapest)</option><option value="sonnet">Sonnet</option></select></div>
+    <div class="row"><label>Let second opinion web-search news</label><label class="switch"><input type="checkbox" id="final_web_search"><span></span></label></div>
+    <div class="row"><label>Order style</label><select class="ctl" id="order_style"><option value="take">Take the ask now</option><option value="make">Post limit (cheaper, may not fill)</option></select></div>
+    <div class="row"><label>Scan every (minutes)</label><input class="ctl" type="number" id="scan_interval_minutes" min="15"></div>
+    <div class="row"><label>Look ahead (hours)</label><input class="ctl" type="number" id="horizon_hours" min="1"></div>
+    <div class="row"><label>Skip games ending within (hours) <span class="mute">(avoids live games)</span></label><input class="ctl" type="number" id="min_hours_to_end" min="0" step="0.5"></div>
+    <div class="row"><label>Min style fit (0-10)</label><input class="ctl" type="number" id="min_style_fit" min="0" max="10"></div>
+    <div class="row"><label>Paper bankroll ($)</label><input class="ctl" type="number" id="paper_bankroll" min="1"></div>
+    <div class="row"><label>Claude calls / day</label><input class="ctl" type="number" id="max_llm_calls_per_day" min="1"></div>
+    <div class="row"><label>Claude calls / 5 hours</label><input class="ctl" type="number" id="max_llm_calls_per_5h" min="1"></div>
+    <div class="row"><label>Tokens / day</label><input class="ctl" type="number" id="max_tokens_per_day" min="5000" step="5000"></div>
+    <div style="margin:10px 0 6px" class="mute">Sports</div>
+    <div class="sports" id="sports"></div>
+    <div style="margin:10px 0 6px" class="mute">Bet types</div>
+    <div class="sports" id="bet_types"></div>
+    <div style="margin-top:12px"><button class="primary" id="saveCtl">Save controls</button></div>
+  </section>
+
+  <section class="card">
+    <h2>His betting style</h2>
+    <label class="mute">In his words</label>
+    <textarea id="styleNotes" placeholder="e.g. Mostly NBA and NFL. Loves home underdogs, fades public favorites on primetime. Never bets the Cowboys. Small bets on overs in high-pace NBA games."></textarea>
+    <div class="row"><label>Leans toward</label><select class="ctl" id="styleLean"><option value="any">Anything</option><option value="favorites">Favorites</option><option value="underdogs">Underdogs</option></select></div>
+    <label class="mute">Teams/players he likes (comma separated)</label><input type="text" id="styleLove">
+    <label class="mute" style="display:block;margin-top:8px">Never bet on</label><input type="text" id="styleAvoid">
+    <label class="mute" style="display:block;margin-top:8px">Learned from his Kalshi history</label>
+    <textarea id="styleLearned" style="min-height:60px"></textarea>
+    <div style="margin-top:10px;display:flex;gap:8px"><button class="primary" id="saveStyle">Save style</button><button id="learnStyle">Learn from my Kalshi history</button></div>
+    <div class="hint">Learning reads his last 180 days of fills. It is plain math and costs no Claude usage.</div>
+  </section>
+
+  <section class="card wide">
+    <h2>Bets</h2>
+    <div class="scroll"><table id="bets"></table></div>
+  </section>
+
+  <section class="card wide">
+    <h2>Activity</h2>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const SPORTS = ["NFL","NBA","MLB","NHL","NCAAF","NCAAB","WNBA","Soccer","UFC","Boxing","Tennis","Golf","F1","NASCAR","Esports"];
+const LABELS = { kelly_fraction:"Kelly fraction", min_edge:"Min edge ($)", min_confidence:"Min confidence", max_stake_pct:"Max stake (% bankroll)",
+  max_stake_dollars:"Max stake ($)", max_exposure_pct:"Max open exposure (%)", max_daily_loss_pct:"Daily stop-loss (%)", max_bets_per_day:"Max bets / day",
+  max_bets_per_event:"Max bets / game", min_price:"Min price", max_price:"Max price", min_volume_24h:"Min 24h volume", max_spread:"Max bid-ask spread" };
+const BET_TYPES = {winner:"Moneyline", spread:"Spread", total:"Over/under", partial:"Halves/quarters", props:"Player props & specials"};
+const PCT = new Set(["max_stake_pct","max_exposure_pct","max_daily_loss_pct"]);
+let S = null, dirtyCtl = false, dirtyStyle = false;
+const money = v => (v < 0 ? "-$" : "$") + Math.abs(+v || 0).toFixed(2);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+async function api(path, body) {
+  const r = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { alert(j.error || ("Error " + r.status)); throw new Error(j.error); }
+  return j;
+}
+
+function pill(el, text, cls) { el.textContent = text; el.className = "pill " + (cls || ""); }
+
+function render() {
+  const st = S.settings, b = S.bankroll || {}, c = S.claude;
+  pill($("pMode"), st.dry_run ? "PAPER" : "LIVE MONEY", st.dry_run ? "good" : "bad");
+  pill($("pRun"), st.paused ? "Paused" : "Running", st.paused ? "warn" : "good");
+  pill($("pKalshi"), S.kalshi.connected ? "Kalshi " + S.kalshi.env : "Kalshi not connected", S.kalshi.connected ? "" : "bad");
+  const backendName = {claude_cli:"Claude: his plan (Claude Code)", api:"Claude: API key", none:"Claude: not set up"}[c.backend];
+  pill($("pClaude"), backendName, c.backend === "none" ? "bad" : "");
+  $("btnPause").textContent = st.paused ? "Resume" : "Pause";
+  $("btnPause").className = st.paused ? "primary" : "danger";
+  const ls = S.last_scan || {};
+  $("lastScan").textContent = ls.ts ? `Last scan ${new Date(ls.ts*1000).toLocaleTimeString()}: ${ls.candidates ?? 0} candidates, ${ls.bets ?? 0} bets` : "";
+
+  $("bankMode").textContent = b.mode ? "(" + b.mode + ")" : "";
+  $("bankValue").textContent = b.error ? "-" : money(b.value);
+  $("bankCash").textContent = money(b.cash); $("bankExp").textContent = money(b.exposure);
+  $("bankPnl").innerHTML = `<span class="${b.day_pnl >= 0 ? "good" : "bad"}">${money(b.day_pnl)}</span>`;
+  $("bankNote").textContent = b.error ? b.error : b.stopped_for_day ? "Daily stop-loss hit. No new bets until tomorrow." : "";
+
+  $("record").innerHTML = ["paper","live"].map(m => { const r = S.stats[m];
+    const wr = r.n ? Math.round(100 * r.won / r.n) + "%" : "-"; const roi = r.staked ? (100 * r.pnl / r.staked).toFixed(1) + "%" : "-";
+    return `<span class="mute">${m === "paper" ? "Paper" : "Live"}</span><span>${r.won}-${r.n - r.won} (${wr}) · <b class="${r.pnl >= 0 ? "good" : "bad"}">${money(r.pnl)}</b> · ROI ${roi} · ${r.open} open</span>`; }).join("");
+
+  const bar = (v, cap) => `<div class="bar"><i style="width:${Math.min(100, 100 * v / Math.max(cap, 1))}%"></i></div>`;
+  const bo = c.backoff_until * 1000 > Date.now() ? `<div class="bad">Plan limit hit. Waiting until ${new Date(c.backoff_until*1000).toLocaleTimeString()}</div>` : "";
+  $("usage").innerHTML = `${bo}
+    <div class="kv"><span>Calls today</span><span>${c.today.calls} / ${c.caps.calls_day}</span></div>${bar(c.today.calls, c.caps.calls_day)}
+    <div class="kv"><span>Calls last 5h</span><span>${c.last_5h.calls} / ${c.caps.calls_5h}</span></div>${bar(c.last_5h.calls, c.caps.calls_5h)}
+    <div class="kv"><span>Tokens today</span><span>${c.today.tokens.toLocaleString()} / ${c.caps.tokens_day.toLocaleString()}</span></div>${bar(c.today.tokens, c.caps.tokens_day)}
+    <div class="kv"><span class="mute">This month</span><span>${c.month.calls} calls · ${c.month.tokens.toLocaleString()} tok</span>
+    <span class="mute">Projected month</span><span>${c.projected_month_tokens.toLocaleString()} tok</span>
+    <span class="mute">API-price equivalent (month)</span><span>$${(+c.month.cost).toFixed(2)}</span></div>`;
+
+  document.querySelectorAll("#riskSeg button").forEach(x => x.classList.toggle("on", x.dataset.v === st.risk_level));
+  const preset = S.presets[st.risk_level];
+  if (!document.activeElement || !document.activeElement.closest("#riskTable")) {
+    $("riskTable").innerHTML = "<tr><th>Setting</th><th>Preset</th><th>Override</th></tr>" + Object.keys(LABELS).map(k => {
+      const show = v => PCT.has(k) ? (v * 100).toFixed(0) + "%" : v;
+      const ov = st.overrides[k];
+      return `<tr><td>${LABELS[k]}</td><td class="mute">${show(preset[k])}</td><td><input type="number" step="any" data-k="${k}" value="${ov ?? ""}" placeholder="${preset[k]}"></td></tr>`; }).join("");
+  }
+
+  if (!dirtyCtl) {
+    $("dry_run").checked = st.dry_run; $("final_web_search").checked = st.final_web_search;
+    for (const k of ["final_model","screen_model","order_style","scan_interval_minutes","horizon_hours","min_hours_to_end","min_style_fit","paper_bankroll","max_llm_calls_per_day","max_llm_calls_per_5h","max_tokens_per_day"]) $(k).value = st[k];
+    $("sports").innerHTML = SPORTS.map(s => `<label class="${st.sports.includes(s) ? "on" : ""}"><input type="checkbox" value="${s}" ${st.sports.includes(s) ? "checked" : ""}>${s}</label>`).join("");
+    $("bet_types").innerHTML = Object.entries(BET_TYPES).map(([k, v]) => `<label class="${st.bet_types.includes(k) ? "on" : ""}"><input type="checkbox" value="${k}" ${st.bet_types.includes(k) ? "checked" : ""}>${v}</label>`).join("");
+  }
+  if (!dirtyStyle) {
+    const y = S.style; $("styleNotes").value = y.notes || ""; $("styleLean").value = y.lean || "any";
+    $("styleLove").value = (y.love_teams || []).join(", "); $("styleAvoid").value = (y.avoid_teams || []).join(", "); $("styleLearned").value = y.learned || "";
+  }
+
+  $("bets").innerHTML = "<tr><th>When</th><th>Market</th><th>Bet</th><th>Claude</th><th>Why</th><th>Result</th></tr>" + S.bets.map(x => {
+    const res = x.result == null ? `<span class="mute">${esc(x.status)}</span>` : `<span class="${x.pnl >= 0 ? "good" : "bad"}">${x.result === x.side ? "WON" : "lost"} ${money(x.pnl)}</span>`;
+    return `<tr><td class="mute">${new Date(x.ts*1000).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})}${x.dry_run ? " · paper" : ""}</td>
+      <td>${esc(x.label)}</td><td>${x.side.toUpperCase()} ×${x.filled || x.count} @ $${(+x.price).toFixed(2)} (${money(x.cost)})</td>
+      <td>p=${(+x.p).toFixed(2)} · edge ${(100 * x.edge).toFixed(1)}¢ · fit ${(+x.fit).toFixed(0)}</td><td class="mute">${esc(x.reason)}</td><td>${res}</td></tr>`; }).join("");
+
+  $("log").innerHTML = S.log.map(l => `<div class="${l.level}">${new Date(l.ts*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}  ${esc(l.msg)}</div>`).join("");
+}
+
+async function refresh() { try { S = await api("/api/state"); render(); } catch (e) {} }
+
+document.addEventListener("input", e => { if (e.target.closest(".card") && e.target.closest("#styleNotes, #styleLean, #styleLove, #styleAvoid, #styleLearned")) dirtyStyle = true;
+  else if (e.target.closest(".card") && !e.target.closest("#riskTable")) dirtyCtl = true; });
+document.addEventListener("click", e => { const l = e.target.closest(".sports label"); if (l) { e.preventDefault(); const i = l.querySelector("input"); i.checked = !i.checked; l.classList.toggle("on", i.checked); dirtyCtl = true; } });
+
+$("riskSeg").onclick = async e => { const v = e.target.dataset.v; if (!v) return;
+  if (v === "degen" && !confirm("Degen mode bets big and often. Sure?")) return;
+  await api("/api/settings", {risk_level: v}); refresh(); };
+$("saveRisk").onclick = async () => { const o = {}; document.querySelectorAll("#riskTable input").forEach(i => { if (i.value !== "") o[i.dataset.k] = +i.value; });
+  await api("/api/settings", {overrides: o}); refresh(); };
+$("clearRisk").onclick = async () => { await api("/api/settings", {overrides: {}}); refresh(); };
+$("btnScan").onclick = async () => { await api("/api/action", {action: "scan_now"}); setTimeout(refresh, 1500); };
+$("btnPause").onclick = async () => { await api("/api/settings", {paused: !S.settings.paused}); refresh(); };
+$("saveCtl").onclick = async () => {
+  const p = { final_web_search: $("final_web_search").checked,
+    sports: [...document.querySelectorAll("#sports input:checked")].map(i => i.value),
+    bet_types: [...document.querySelectorAll("#bet_types input:checked")].map(i => i.value) };
+  for (const k of ["final_model","screen_model","order_style"]) p[k] = $(k).value;
+  for (const k of ["scan_interval_minutes","horizon_hours","min_hours_to_end","min_style_fit","paper_bankroll","max_llm_calls_per_day","max_llm_calls_per_5h","max_tokens_per_day"]) p[k] = +$(k).value;
+  const wantLive = !$("dry_run").checked;
+  if (wantLive && S.settings.dry_run) {
+    const t = prompt("This will place REAL bets with real money on Kalshi.\nType LIVE to confirm:");
+    if (t !== "LIVE") { $("dry_run").checked = true; return; }
+    p.dry_run = false; p.confirm = "LIVE";
+  } else p.dry_run = !wantLive;
+  await api("/api/settings", p); dirtyCtl = false; refresh(); };
+$("saveStyle").onclick = async () => { await api("/api/style", { notes: $("styleNotes").value, lean: $("styleLean").value,
+  love_teams: $("styleLove").value, avoid_teams: $("styleAvoid").value, learned: $("styleLearned").value }); dirtyStyle = false; refresh(); };
+$("learnStyle").onclick = async () => { $("learnStyle").textContent = "Reading history..."; try { await api("/api/action", {action: "learn_style"}); dirtyStyle = false; } finally { $("learnStyle").textContent = "Learn from my Kalshi history"; refresh(); } };
+
+refresh(); setInterval(refresh, 10000);
+</script>
+</body>
+</html>
